@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package fixtures.legacy;
+
+option go_package = "example.com/fixtures/legacy;legacy";
+
+message Request {
+  string query = 1;
+  map<string, int64> weights = 2;
+  oneof selector {
+    string by_name = 3;
+    int64 by_id = 4;
+  }
+  Nested nested = 5;
+  message Nested {
+    repeated bool bits = 1;
+  }
+  Mode mode = 6;
+}
+
+enum Mode {
+  MODE_DEFAULT = 0;
+  MODE_FAST = 1;
+}
+
+message Response {
+  repeated Request echoes = 1;
+}
+
+service Legacy {
+  rpc Call(Request) returns (Response);
+}

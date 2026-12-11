@@ -1,0 +1,22 @@
+edition = "2024";
+
+package fixtures.ed24;
+
+import option "fixtures/opts.proto";
+
+export message Visible {
+  local message Hidden {
+    string note = 1;
+  }
+  int32 id = 1;
+  .fixtures.ed24.Visible.Hidden hidden = 2;
+}
+
+message Plain {
+  .fixtures.ed24.Choice choice = 1;
+}
+
+local enum Choice {
+  CHOICE_UNKNOWN = 0;
+  CHOICE_YES = 1 [(.fixtures.opts.label) = "yes"];
+}

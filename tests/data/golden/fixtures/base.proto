@@ -1,0 +1,13 @@
+syntax = "proto2";
+
+package fixtures.base;
+
+message Base {
+  optional int32 id = 1;
+  optional string note = 2;
+}
+
+enum Level {
+  LEVEL_LOW = 1;
+  LEVEL_HIGH = 2;
+}

@@ -1,0 +1,552 @@
+"""Finding serialized ``FileDescriptorProto`` blobs in a memory image.
+
+Search order (a blob found by an earlier step is not searched again):
+
+1. ``protodesc_cold`` sections.  Current protobuf C++ code (3.x with
+   ``PROTOBUF_SECTION_VARIABLE``, later with ``ABSL_ATTRIBUTE_SECTION_VARIABLE``)
+   puts every ``descriptor_table_protodef_*`` array into this section in
+   GCC/Clang ELF builds that are not for Apple platforms.
+2. Symbols: ``descriptor_table_protodef_*`` (C++), ``*file_*_rawDesc`` (Go
+   protobuf, the blob or a slice header pointing at it) and
+   ``*fileDescriptor_*`` (golang/protobuf v1, a gzip stream).
+3. ``.proto`` file name strings anywhere: a blob starts with field 1 (the file
+   name), so the search backs up from the name to the ``0x0A`` tag in front of
+   its length.  This finds Mach-O and MSVC builds, older C++ builds, Go
+   ``rawDesc`` bytes or string constants and Python ``AddSerializedFile``
+   arguments (a Python marshal length prefix in front of the blob makes it
+   exact).
+4. Compressed streams: gzip streams that hold one descriptor (golang/protobuf
+   v1 ``fileDescriptor_*`` variables) and zlib streams whose contents name
+   ``.proto`` files (PyInstaller archives of compiled ``*_pb2`` modules).
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import heapq
+import zlib
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .descriptor import MAX_BLOB, MAX_NAME, FileBlob, read_file_descriptor, scan_file_descriptor
+from .errors import AnalysisCancelled, ParseError
+from .image import MemoryImage, Region, SectionHint, SymbolHint
+from .message import Message
+from .wire import read_varint
+
+__all__ = [
+    "DEDICATED_SECTIONS", "METHOD_FILENAME", "METHOD_GZIP", "METHOD_LABELS", "METHOD_MANUAL", "METHOD_MARSHAL",
+    "METHOD_SECTION", "METHOD_SYMBOL", "METHOD_ZLIB", "METHODS", "Found", "LocateOptions", "LocateResult", "decode_at", "inflate",
+    "locate", "symbol_kind", "unique_files",
+]
+
+METHOD_SECTION = "section"
+METHOD_SYMBOL = "symbol"
+METHOD_MARSHAL = "marshal"
+METHOD_FILENAME = "filename"
+METHOD_GZIP = "gzip"
+METHOD_ZLIB = "zlib"
+METHOD_MANUAL = "manual"
+#: Every method, most trustworthy first (the first copy of a file found this way is the one reported).
+METHODS = (METHOD_SECTION, METHOD_SYMBOL, METHOD_MARSHAL, METHOD_FILENAME, METHOD_GZIP, METHOD_ZLIB, METHOD_MANUAL)
+METHOD_LABELS: Mapping[str, str] = MappingProxyType({
+    METHOD_SECTION: "protodesc_cold section",
+    METHOD_SYMBOL: "symbol",
+    METHOD_MARSHAL: "Python marshal bytes",
+    METHOD_FILENAME: ".proto name scan",
+    METHOD_GZIP: "gzip stream",
+    METHOD_ZLIB: "zlib stream",
+    METHOD_MANUAL: "decoded at a chosen address",
+})
+DEDICATED_SECTIONS = frozenset({"protodesc_cold", ".protodesc_cold"})
+_GZIP_MAGIC = b"\x1f\x8b\x08"
+_ZLIB_HEADERS = (b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda")
+_FIRST_CHUNK = 1 << 10
+_LAST_CHUNK = 1 << 20
+
+Progress = Optional[Callable[[str], None]]
+Cancel = Optional[Callable[[], bool]]
+
+
+@dataclass(frozen=True)
+class Found:
+    """One blob.
+
+    ``address`` is where the blob starts, or for a blob inside a compressed
+    stream where the stream starts (``stream_size`` compressed bytes; the
+    blob is ``inner_offset`` bytes into the decompressed data).  ``data`` is
+    the serialized ``FileDescriptorProto`` (``size`` bytes).
+    """
+
+    address: int
+    size: int
+    data: bytes = field(repr=False)
+    file: Message = field(repr=False)
+    method: str
+    region: str = ""
+    exact: bool = False
+    stream_size: int = 0
+    inner_offset: int = 0
+    symbol: str = ""
+    warnings: Tuple[str, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return self.file.get("name", "")
+
+    @property
+    def compressed(self) -> bool:
+        return self.method in (METHOD_GZIP, METHOD_ZLIB)
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+    @property
+    def span(self) -> Tuple[int, int]:
+        """The address range the blob (or its compressed stream) occupies."""
+        return self.address, self.address + (self.stream_size if self.compressed else self.size)
+
+
+@dataclass(frozen=True)
+class LocateOptions:
+    sections: bool = True
+    symbols: bool = True
+    filenames: bool = True
+    compressed: bool = True
+    #: Stop after this many blobs.
+    max_blobs: int = 20000
+    #: Compressed streams tried at most (most candidates are not streams at all and fail at once).
+    max_streams: int = 200000
+    #: Largest decompressed stream, and the total decompressed across all streams.
+    max_stream_output: int = 32 << 20
+    max_total_output: int = 512 << 20
+    #: Largest compressed stream read.
+    max_stream_input: int = 16 << 20
+    #: Bytes that candidates which turn out not to be descriptors may make the search decode, per byte of the
+    #: image plus a base allowance.  A rejected candidate normally costs a few bytes; crafted data in which
+    #: every one of thousands of candidates reads far ahead before it fails would otherwise take hours
+    #: (decoding runs at roughly a megabyte per second for dense small messages).  Real binaries reject a few
+    #: dozen bytes in all.
+    scan_work_per_byte: int = 2
+    scan_work_base: int = 1 << 20
+    #: Compressed bytes the stream search may feed to the decompressor, per byte of the image plus a base.
+    stream_work_per_byte: int = 8
+    stream_work_base: int = 256 << 20
+
+
+@dataclass(frozen=True)
+class LocateResult:
+    found: Tuple[Found, ...]
+    warnings: Tuple[str, ...]
+    stats: Mapping[str, int]
+
+
+def symbol_kind(name: str) -> Optional[str]:
+    """``cpp``, ``go`` or ``go-legacy`` for the symbol names generated code gives descriptor data."""
+    if "descriptor_table_protodef_" in name:  # plain, Mach-O "_"-prefixed, or a mangled local (_ZL49...)
+        return "cpp"
+    tail = name.rsplit("/", 1)[-1]
+    member = tail.split(".", 1)[-1] if "." in tail else tail
+    if member.startswith("file_") and member.endswith("_rawDesc"):
+        return "go"
+    if member.startswith("fileDescriptor_"):
+        return "go-legacy"
+    return None
+
+
+def inflate(data, pos: int, *, gzip: bool, limit: int, max_input: int = 16 << 20) -> Optional[Tuple[bytes, int]]:
+    """Decompress the gzip (``gzip``) or zlib stream at ``data[pos]``.
+
+    Returns ``(output, compressed size)``, or ``None`` when the bytes are not a
+    complete, valid stream or it would decompress to more than ``limit`` bytes.
+    """
+    return _inflate(data, pos, gzip, limit, max_input)[0]
+
+
+def _inflate(data, pos: int, gzip: bool, limit: int, max_input: int) -> Tuple[Optional[Tuple[bytes, int]], int]:
+    """:func:`inflate` and how many compressed bytes it fed to the decompressor (the work it did).
+
+    The input goes in growing chunks, so a candidate that is not a stream
+    (nearly all of them) stops after the first small chunk.
+    """
+    decompressor = zlib.decompressobj(31 if gzip else 15)
+    view = memoryview(data)
+    end = min(len(data), pos + max(0, max_input))
+    output = bytearray()
+    fed = pos
+    step = _FIRST_CHUNK
+    while fed < end:
+        chunk = view[fed:min(end, fed + step)]
+        fed += len(chunk)
+        try:
+            output += decompressor.decompress(chunk, limit + 1 - len(output))
+        except zlib.error:
+            return None, fed - pos
+        if len(output) > limit:
+            return None, fed - pos  # it decompresses to too much
+        if decompressor.eof:
+            return (bytes(output), fed - pos - len(decompressor.unused_data)), fed - pos
+        step = min(step * 2, _LAST_CHUNK)
+    return None, fed - pos  # truncated, or longer than max_input
+
+
+def _occurrences(data, magic: bytes, gzip: bool) -> Iterator[Tuple[int, bool]]:
+    """``(offset, gzip)`` of every occurrence of a stream header ``magic`` in ``data``, in order."""
+    pos = data.find(magic)
+    while pos >= 0:
+        yield pos, gzip
+        pos = data.find(magic, pos + 1)
+
+
+class _Covered:
+    """Address ranges already claimed by a blob (sorted, non-overlapping)."""
+
+    def __init__(self) -> None:
+        self.starts: List[int] = []
+        self.ends: List[int] = []
+
+    def add(self, start: int, end: int) -> None:
+        index = bisect.bisect_left(self.starts, start)
+        self.starts.insert(index, start)
+        self.ends.insert(index, end)
+
+    def __contains__(self, addr: int) -> bool:
+        index = bisect.bisect_right(self.starts, addr) - 1
+        return index >= 0 and addr < self.ends[index]
+
+
+def _name_candidates(buf, name_end: int) -> Iterable[int]:
+    """Tag positions that could start a blob whose file name ends at ``name_end``.
+
+    The tag ``0x0A`` is followed by the name length and the name; a name holds
+    no control characters, so once a ``0x0A`` byte turns out not to be the tag,
+    only the two positions before it can still be (the length takes one or
+    two bytes).  This covers a 10-byte name, whose length byte is ``0x0A``
+    too.
+    """
+    floor = max(0, name_end - MAX_NAME - 3)
+    tag = buf.rfind(b"\n", floor, max(floor, name_end - 8))
+    if tag < 0:
+        return
+    for candidate in (tag, tag - 1, tag - 2):
+        if candidate < floor or buf[candidate] != 0x0A:
+            continue
+        try:
+            length, body = read_varint(buf, candidate + 1, name_end)
+        except ParseError:
+            continue
+        if length >= 7 and body + length == name_end:
+            yield candidate
+
+
+def _marshal_length(buf, tag: int) -> Optional[int]:
+    """The length of a Python marshal bytes object that starts right before ``tag`` (``s`` type code)."""
+    if tag < 5 or buf[tag - 5] not in (0x73, 0xF3):
+        return None
+    length = int.from_bytes(bytes(buf[tag - 4:tag]), "little")
+    return length if 0 < length <= min(len(buf) - tag, MAX_BLOB) else None
+
+
+Charge = Callable[[int, int], None]
+
+
+def _attempt(buf, start: int, charge: Charge, length: Optional[int] = None,
+             strict: bool = False) -> Optional[FileBlob]:
+    """The blob at ``start``, or ``None`` after charging what the failed attempt decoded (``(start, end)``)."""
+    try:
+        blob, examined = scan_file_descriptor(buf, start, length=length, strict=strict)
+    except ParseError:  # the start or length does not fit the buffer
+        return None
+    if blob is None:
+        charge(start, examined)
+    return blob
+
+
+def _read_named_blob(buf, tag: int, charge: Charge) -> Optional[Tuple[FileBlob, bool]]:
+    """The blob at ``tag`` (``(blob, marshal)``), using a marshal length prefix when one fits."""
+    length = _marshal_length(buf, tag)
+    if length is not None:
+        blob = _attempt(buf, tag, charge, length, True)
+        if blob is not None:
+            return blob, True
+    blob = _attempt(buf, tag, charge)
+    return (blob, False) if blob is not None else None
+
+
+def decode_at(image: MemoryImage, address: int, *, length: Optional[int] = None) -> Found:
+    """Decode the blob at ``address`` (the "decode at address" command); raises :class:`ParseError`."""
+    region = image.region_at(address)
+    if region is None:
+        raise ParseError("the address is not mapped", address)
+    offset = address - region.start
+    blob = read_file_descriptor(region.data, offset, length=length)
+    return Found(address, blob.size, bytes(region.data[blob.start:blob.end]), blob.file, METHOD_MANUAL,
+                 region.name, blob.exact, warnings=blob.warnings)
+
+
+class _Search:
+    def __init__(self, image: MemoryImage, options: LocateOptions, progress: Progress, cancel: Cancel) -> None:
+        self.image = image
+        self.options = options
+        self.progress = progress
+        self.cancel = cancel
+        self.found: List[Found] = []
+        self.covered = _Covered()
+        self.warnings: List[str] = []
+        self.stats: Dict[str, int] = {"name_hits": 0, "streams_tried": 0, "streams_inflated": 0,
+                                      "inflated_bytes": 0, "rejected_bytes": 0, "stream_input_bytes": 0}
+        self.full = False
+        self.scan_work_left = options.scan_work_per_byte * image.size + options.scan_work_base
+        self.stream_work_left = options.stream_work_per_byte * image.size + options.stream_work_base
+        self.tried_symbols: Set[Tuple[int, bool]] = set()
+        self._ticks = 0
+
+    # -- bookkeeping
+    def tick(self, every: int = 1) -> None:
+        self._ticks += 1
+        if self.cancel is not None and self._ticks % every == 0 and self.cancel():
+            raise AnalysisCancelled("search cancelled")
+
+    def say(self, text: str) -> None:
+        if self.progress is not None:
+            self.progress(text)
+
+    def warn(self, text: str) -> None:
+        if text not in self.warnings:
+            self.warnings.append(text)
+
+    @property
+    def exhausted(self) -> bool:
+        """Whether rejected candidates used up the decoding budget (the candidate searches stop then)."""
+        return self.scan_work_left < 0
+
+    def charge(self, start: int, examined: int) -> None:
+        """Count the bytes a candidate that was not a descriptor made the search decode."""
+        was_exhausted = self.exhausted
+        cost = max(1, examined - start)
+        self.stats["rejected_bytes"] += cost
+        self.scan_work_left -= cost
+        if self.exhausted and not was_exhausted:
+            self.warn(f"stopped searching after decoding {self.stats['rejected_bytes']} bytes of candidates that were "
+                      "not descriptors (the data looks crafted to slow the search down)")
+
+    def add(self, found: Found, *, cover: bool = True) -> bool:
+        if len(self.found) >= self.options.max_blobs:
+            self.full = True
+            self.warn(f"stopped after {self.options.max_blobs} descriptors")
+            return False
+        self.found.append(found)
+        if cover:
+            start, end = found.span
+            self.covered.add(start, end)
+        return True
+
+    def add_blob(self, region: Region, blob: FileBlob, method: str, where: str, symbol: str = "") -> None:
+        self.add(Found(region.start + blob.start, blob.size, bytes(region.data[blob.start:blob.end]), blob.file,
+                       method, where or region.name, blob.exact, symbol=symbol, warnings=blob.warnings))
+
+    # -- 1. dedicated sections
+    def scan_section(self, hint: SectionHint) -> None:
+        for region in self.image.regions:
+            lo, hi = max(hint.start, region.start), min(hint.end, region.end)
+            if lo >= hi:
+                continue
+            self.say(f"Reading section {hint.name}")
+            data = region.data
+            pos, stop = lo - region.start, hi - region.start
+            while pos < stop and not self.full and not self.exhausted:
+                tag = data.find(b"\n", pos, stop)
+                if tag < 0:
+                    break
+                self.tick(256)
+                if region.start + tag in self.covered:
+                    pos = tag + 1
+                    continue
+                blob, examined = scan_file_descriptor(data, tag, stop)
+                if blob is None:
+                    self.charge(tag, examined)
+                    pos = tag + 1
+                    continue
+                self.add_blob(region, blob, METHOD_SECTION, hint.name)
+                pos = blob.end
+
+    # -- 2. symbols
+    def try_symbol(self, symbol: SymbolHint) -> None:
+        kind = symbol_kind(symbol.name)
+        if kind is None or symbol.address in self.covered or self.exhausted:
+            return
+        key = (symbol.address, kind == "go-legacy")  # aliases of one address are tried once per way of reading
+        if key in self.tried_symbols:
+            return
+        self.tried_symbols.add(key)
+        region = self.image.region_at(symbol.address)
+        if region is None:
+            return
+        offset = symbol.address - region.start
+        if kind == "go-legacy":
+            self._symbol_stream(region, offset, symbol)
+            return
+        blob = _attempt(region.data, offset, self.charge)
+        if blob is not None:
+            self.add_blob(region, blob, METHOD_SYMBOL, "", symbol.name)
+            return
+        target = self._slice(symbol.address)
+        if target is not None:
+            data_region, data_offset, length = target
+            blob = _attempt(data_region.data, data_offset, self.charge, length)
+            if blob is not None:
+                self.add_blob(data_region, blob, METHOD_SYMBOL, "", symbol.name)
+
+    def _slice(self, address: int) -> Optional[Tuple[Region, int, int]]:
+        """A Go slice header ``(data, len, cap)`` at ``address`` pointing at mapped bytes."""
+        p = self.image.ptrsize
+        pointer = self.image.read_pointer(address)
+        length = self.image.read_uint(address + p, p)
+        capacity = self.image.read_uint(address + 2 * p, p)
+        if pointer is None or length is None or capacity is None or not 0 < length <= capacity:
+            return None
+        region = self.image.region_at(pointer)
+        if region is None or pointer + length > region.end or pointer in self.covered:
+            return None
+        return region, pointer - region.start, length
+
+    def _symbol_stream(self, region: Region, offset: int, symbol: SymbolHint) -> None:
+        targets = [(region, offset, len(region.data) - offset)]
+        header = self._slice(symbol.address)
+        if header is not None:
+            targets.append(header)
+        for data_region, data_offset, length in targets:
+            if data_region.data[data_offset:data_offset + 3] != _GZIP_MAGIC:
+                continue
+            if self._stream(data_region, data_offset, gzip=True, symbol=symbol.name, limit_input=length):
+                return
+
+    # -- 3. file names
+    def scan_names(self, region: Region) -> None:
+        data = region.data
+        pos = data.find(b".proto")
+        while pos >= 0 and not self.full and not self.exhausted:
+            self.stats["name_hits"] += 1
+            self.tick(512)
+            name_end = pos + 6
+            if region.start + pos not in self.covered:
+                for tag in _name_candidates(data, name_end):
+                    if region.start + tag in self.covered:
+                        continue
+                    result = _read_named_blob(data, tag, self.charge)
+                    if result is not None:
+                        blob, marshal = result
+                        self.add_blob(region, blob, METHOD_MARSHAL if marshal else METHOD_FILENAME, "")
+                        break
+            pos = data.find(b".proto", pos + 1)
+
+    # -- 4. compressed streams
+    def scan_streams(self, region: Region) -> None:
+        data = region.data
+        headers = [_occurrences(data, _GZIP_MAGIC, True)] + [_occurrences(data, h, False) for h in _ZLIB_HEADERS]
+        for pos, gzip in heapq.merge(*headers):  # in address order, without listing them all first
+            if self.full:
+                return
+            if self.stats["streams_tried"] >= self.options.max_streams:
+                self.warn(f"stopped after trying {self.options.max_streams} compressed streams")
+                return
+            if self.stats["inflated_bytes"] >= self.options.max_total_output:
+                self.warn(f"stopped decompressing streams after {self.options.max_total_output >> 20} MiB of output")
+                return
+            if self.stream_work_left < 0:
+                self.warn(f"stopped decompressing streams after reading {self.stats['stream_input_bytes']} "
+                          "compressed bytes")
+                return
+            if region.start + pos in self.covered:
+                continue
+            self.tick(64)
+            self._stream(region, pos, gzip=gzip)
+
+    def _stream(self, region: Region, pos: int, *, gzip: bool, symbol: str = "",
+                limit_input: Optional[int] = None) -> bool:
+        self.stats["streams_tried"] += 1
+        max_input = min(self.options.max_stream_input, limit_input or self.options.max_stream_input)
+        result, fed = _inflate(region.data, pos, gzip, self.options.max_stream_output, max_input)
+        self.stats["stream_input_bytes"] += fed
+        self.stream_work_left -= fed
+        if result is None:
+            return False
+        output, consumed = result
+        self.stats["streams_inflated"] += 1
+        self.stats["inflated_bytes"] += len(output)
+        address = region.start + pos
+        method = METHOD_GZIP if gzip else METHOD_ZLIB
+        if gzip and output[:1] == b"\n":
+            try:
+                blob = read_file_descriptor(output, 0, length=len(output), strict=True)
+            except ParseError:
+                blob = None
+            if blob is not None and blob.name.endswith(".proto"):
+                return self.add(Found(address, blob.size, bytes(output), blob.file, method, region.name, True,
+                                      stream_size=consumed, symbol=symbol, warnings=blob.warnings))
+        added = False
+        pos_name = output.find(b".proto")
+        inner = _Covered()
+        while pos_name >= 0 and not self.full and not self.exhausted:
+            name_end = pos_name + 6
+            if pos_name not in inner:
+                for tag in _name_candidates(output, name_end):
+                    found = _read_named_blob(output, tag, self.charge)
+                    if found is None:
+                        continue
+                    blob, _marshal = found
+                    inner.add(blob.start, blob.end)
+                    added = self.add(Found(address, blob.size, bytes(output[blob.start:blob.end]), blob.file, method,
+                                           region.name, blob.exact, stream_size=consumed, inner_offset=blob.start,
+                                           symbol=symbol, warnings=blob.warnings), cover=False) or added
+                    break
+            pos_name = output.find(b".proto", pos_name + 1)
+        if added:
+            self.covered.add(address, address + consumed)
+        return added
+
+
+def locate(image: MemoryImage, sections: Sequence[SectionHint] = (), symbols: Sequence[SymbolHint] = (),
+           options: LocateOptions = LocateOptions(), *, progress: Progress = None,
+           should_cancel: Cancel = None) -> LocateResult:
+    """Every descriptor blob in ``image`` (see the module documentation for the search order)."""
+    search = _Search(image, options, progress, should_cancel)
+    if options.sections:
+        for hint in sections:
+            if hint.name in DEDICATED_SECTIONS:
+                search.scan_section(hint)
+    if options.symbols:
+        for symbol in symbols:
+            search.tick(256)
+            search.try_symbol(symbol)
+    if options.filenames:
+        for region in image.regions:
+            if region.readable:
+                search.say(f"Searching for .proto names at {region.start:#x}")
+                search.scan_names(region)
+    if options.compressed:
+        for region in image.regions:
+            if region.readable:
+                search.say(f"Searching compressed streams at {region.start:#x}")
+                search.scan_streams(region)
+    found = sorted(search.found, key=lambda f: (f.address, f.inner_offset))
+    stats = dict(search.stats)
+    stats["blobs"] = len(found)
+    return LocateResult(tuple(found), tuple(search.warnings), stats)
+
+
+def unique_files(found: Iterable[Found]) -> List[Tuple[Found, List[Found]]]:
+    """``(representative, copies)`` per distinct blob (same name and bytes), best method first."""
+    groups: Dict[Tuple[str, str], List[Found]] = {}
+    for item in found:
+        groups.setdefault((item.name, item.digest), []).append(item)
+    order = {method: index for index, method in enumerate(METHODS)}
+    result = []
+    for copies in groups.values():
+        copies.sort(key=lambda f: (order.get(f.method, len(order)), f.address, f.inner_offset))
+        result.append((copies[0], copies))
+    result.sort(key=lambda pair: (pair[0].name, pair[0].address))
+    return result

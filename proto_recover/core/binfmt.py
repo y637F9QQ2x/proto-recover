@@ -1,0 +1,443 @@
+"""Mapping ELF, PE and Mach-O files into a :class:`MemoryImage` (for scripting without Binary Ninja).
+
+Inside Binary Ninja the view supplies the mapped segments; this loader exists
+so that the analysis also works on a file.  It maps loadable segments at their
+link-time addresses, applies ELF ``RELATIVE`` relocations with explicit
+addends (position-independent executables keep pointers there), lists the
+sections and reads the symbol tables (ELF, PE/COFF and Mach-O).  Anything
+else is mapped as one raw region at address 0.
+"""
+
+from __future__ import annotations
+
+import bisect
+import struct
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Dict, List, Optional, Tuple
+
+from .errors import ParseError
+from .image import MemoryImage, Region, SectionHint, SymbolHint
+
+__all__ = ["LoadedBinary", "load_binary", "load_elf", "load_macho", "load_pe", "load_raw"]
+
+#: Largest zero fill added for memory a segment reserves beyond its file data (.bss).
+MAX_FILL = 16 << 20
+#: Most zero fill added for one file in all.
+MAX_TOTAL_FILL = 64 << 20
+#: File data is mapped at most this many times over (segments of real files barely overlap).
+MAX_MAPPING_FACTOR = 4
+MAX_HEADERS = 4096
+#: Most symbols (and relocations) read from one file, over all of its tables.
+MAX_SYMBOLS = 2_000_000
+#: Longest symbol or section name read from a string table.
+MAX_STRING = 8192
+_SEGMENT = Tuple[int, bytearray, str, int]
+_ELF_MACHINES = MappingProxyType({3: "x86", 8: "mips", 20: "ppc", 21: "ppc64", 40: "armv7", 62: "x86_64",
+                                  183: "aarch64", 243: "riscv"})
+#: The RELATIVE relocation type per ELF machine.
+_ELF_RELATIVE = MappingProxyType({3: 8, 20: 22, 21: 22, 40: 23, 62: 8, 183: 1027, 243: 3})
+_PE_MACHINES = MappingProxyType({0x14C: "x86", 0x8664: "x86_64", 0x1C4: "armv7", 0xAA64: "aarch64"})
+_MACHO_CPUS = MappingProxyType({7: "x86", 0x01000007: "x86_64", 12: "armv7", 0x0100000C: "aarch64",
+                                18: "ppc", 0x01000012: "ppc64"})
+
+
+@dataclass(frozen=True)
+class LoadedBinary:
+    image: MemoryImage
+    sections: Tuple[SectionHint, ...]
+    symbols: Tuple[SymbolHint, ...]
+    format: str
+    arch: str = ""
+
+
+def _unpack(fmt: str, data: bytes, offset: int) -> tuple:
+    if offset < 0:
+        raise ParseError(f"negative header offset ({fmt})", offset)
+    try:
+        return struct.unpack_from(fmt, data, offset)
+    except (struct.error, OverflowError):
+        raise ParseError(f"truncated header ({fmt})", offset) from None
+
+
+def _chunk(data: bytes, offset: int, size: int) -> bytes:
+    if offset < 0 or size < 0 or offset > len(data):
+        raise ParseError("file range is outside the file", offset)
+    return data[offset:offset + size]
+
+
+def _cstr(table: bytes, offset: int) -> str:
+    """The NUL-terminated string at ``offset`` (at most :data:`MAX_STRING` bytes of it)."""
+    if not 0 <= offset < len(table):
+        return ""
+    stop = min(len(table), offset + MAX_STRING)
+    end = table.find(b"\x00", offset, stop)
+    return table[offset:end if end >= 0 else stop].decode("utf-8", "replace")
+
+
+class _Budget:
+    """What one file may map: its data :data:`MAX_MAPPING_FACTOR` times over and :data:`MAX_TOTAL_FILL` of zeros.
+
+    Header counts and sizes come from the file, so without these caps a small
+    crafted file could make the loader allocate many gigabytes (thousands of
+    segments that each map the whole file or reserve a large ``.bss``).
+    """
+
+    def __init__(self, size: int) -> None:
+        self.data_left = max(MAX_MAPPING_FACTOR * size, 1 << 20)
+        self.fill_left = MAX_TOTAL_FILL
+        self.symbols_left = MAX_SYMBOLS
+
+    def body(self, data: bytes, offset: int, size: int, memsize: int) -> bytearray:
+        """``size`` file bytes at ``offset``, zero-filled up to ``memsize`` (the fill is capped, not refused)."""
+        chunk = _chunk(data, offset, size) if size > 0 else b""
+        if len(chunk) > self.data_left:
+            raise ParseError("the file maps more data than it holds", offset)
+        self.data_left -= len(chunk)
+        fill = min(max(0, memsize - len(chunk)), MAX_FILL, self.fill_left)
+        self.fill_left -= fill
+        body = bytearray(chunk)
+        body += bytes(fill)
+        return body
+
+    def symbols(self, wanted: int) -> int:
+        """How many of ``wanted`` table entries may still be read."""
+        allowed = max(0, min(wanted, self.symbols_left))
+        self.symbols_left -= allowed
+        return allowed
+
+
+def _kept(segments: List[_SEGMENT]) -> List[_SEGMENT]:
+    """The segments :class:`MemoryImage` keeps: sorted by address, overlaps and empty ones dropped."""
+    kept: List[_SEGMENT] = []
+    for segment in sorted((s for s in segments if s[1]), key=lambda s: s[0]):
+        if kept and segment[0] < kept[-1][0] + len(kept[-1][1]):
+            continue
+        kept.append(segment)
+    return kept
+
+
+def load_raw(data: bytes) -> LoadedBinary:
+    return LoadedBinary(MemoryImage([Region(0, bytes(data), "raw")]), (), (), "raw")
+
+
+def load_binary(data: bytes) -> LoadedBinary:
+    """Map ``data`` by its format; files that are not ELF, PE or Mach-O (or are malformed) map raw."""
+    try:
+        if data[:4] == b"\x7fELF":
+            return load_elf(data)
+        if data[:2] == b"MZ":
+            return load_pe(data)
+        if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+                        b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+            return load_macho(data)
+    except ParseError:
+        pass
+    return load_raw(data)
+
+
+# --------------------------------------------------------------------------- ELF
+
+
+def load_elf(data: bytes) -> LoadedBinary:
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        raise ParseError("not an ELF file", 0)
+    is64, big = data[4] == 2, data[5] == 2
+    e = ">" if big else "<"
+    if is64:
+        (e_type, machine, _version, _entry, phoff, shoff, _flags, _ehsize, phentsize, phnum, shentsize, shnum,
+         shstrndx) = _unpack(e + "HHIQQQIHHHHHH", data, 16)
+    else:
+        (e_type, machine, _version, _entry, phoff, shoff, _flags, _ehsize, phentsize, phnum, shentsize, shnum,
+         shstrndx) = _unpack(e + "HHIIIIIHHHHHH", data, 16)
+    ptrsize = 8 if is64 else 4
+    if phnum and phentsize < (56 if is64 else 32):
+        raise ParseError(f"program header entries of {phentsize} bytes are too small", 16)
+    budget = _Budget(len(data))
+    segments: List[_SEGMENT] = []
+    for index in range(min(phnum, MAX_HEADERS)):
+        offset = phoff + index * phentsize
+        if is64:
+            p_type, p_flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, _align = _unpack(e + "IIQQQQQQ", data,
+                                                                                             offset)
+        else:
+            p_type, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, p_flags, _align = _unpack(e + "IIIIIIII", data,
+                                                                                             offset)
+        if p_type != 1 or p_memsz == 0:
+            continue
+        body = budget.body(data, p_offset, min(p_filesz, p_memsz), p_memsz)
+        segments.append((p_vaddr, body, f"segment {index}", p_flags))
+    sections = _elf_sections(data, e, is64, shoff, shentsize, shnum, shstrndx)
+    if not segments:  # a relocatable object: lay the allocated sections out one after another
+        sections, segments = _layout_object(data, sections, budget)
+    segments = _kept(segments)
+    _elf_relocate(data, e, is64, machine, sections, segments, ptrsize, budget)
+    regions = [Region(start, bytes(body), name, bool(flags & 4), bool(flags & 2), bool(flags & 1))
+               for start, body, name, flags in segments]
+    hints = tuple(SectionHint(s["name"], s["addr"], s["addr"] + s["size"]) for s in sections
+                  if s["flags"] & 2 and s["size"])
+    symbols = _elf_symbols(data, e, is64, sections, e_type == 1, budget)
+    return LoadedBinary(MemoryImage(regions, ptrsize=ptrsize, big_endian=big), hints, symbols, "elf",
+                        _ELF_MACHINES.get(machine, f"elf-{machine}"))
+
+
+def _elf_sections(data: bytes, e: str, is64: bool, shoff: int, shentsize: int, shnum: int,
+                  shstrndx: int) -> List[Dict[str, int]]:
+    sections: List[Dict] = []
+    if not shoff:
+        return sections
+    if shnum and shentsize < (64 if is64 else 40):
+        raise ParseError(f"section header entries of {shentsize} bytes are too small", shoff)
+    for index in range(min(shnum, MAX_HEADERS)):
+        offset = shoff + index * shentsize
+        if is64:
+            name, s_type, flags, addr, off, size, link, info, _align, entsize = _unpack(e + "IIQQQQIIQQ", data, offset)
+        else:
+            name, s_type, flags, addr, off, size, link, info, _align, entsize = _unpack(e + "IIIIIIIIII", data, offset)
+        sections.append({"name_offset": name, "type": s_type, "flags": flags, "addr": addr, "offset": off,
+                         "size": size, "link": link, "info": info, "entsize": entsize, "index": index})
+    names = b""
+    if 0 < shstrndx < len(sections):
+        table = sections[shstrndx]
+        names = _chunk(data, table["offset"], table["size"])
+    for section in sections:
+        section["name"] = _cstr(names, section["name_offset"])  # type: ignore[assignment]
+    return sections
+
+
+def _layout_object(data: bytes, sections: List[Dict], budget: _Budget) -> Tuple[List[Dict], List[_SEGMENT]]:
+    segments = []
+    cursor = 0x10000
+    for section in sections:
+        if not section["flags"] & 2 or not section["size"]:
+            continue
+        cursor = (cursor + 15) & ~15
+        section["addr"] = cursor
+        if section["type"] == 8:  # SHT_NOBITS
+            body = budget.body(data, 0, 0, section["size"])
+        else:
+            body = budget.body(data, section["offset"], section["size"], 0)
+        flags = 4 | (2 if section["flags"] & 1 else 0) | (1 if section["flags"] & 4 else 0)
+        segments.append((cursor, body, section["name"], flags))
+        cursor += len(body)
+    return sections, segments
+
+
+def _write(segments: List[_SEGMENT], starts: List[int], addr: int, value: bytes) -> None:
+    index = bisect.bisect_right(starts, addr) - 1
+    if index >= 0:
+        start, body, _name, _flags = segments[index]
+        if addr + len(value) <= start + len(body):
+            body[addr - start:addr - start + len(value)] = value
+
+
+def _elf_relocate(data: bytes, e: str, is64: bool, machine: int, sections: List[Dict],
+                  segments: List[_SEGMENT], ptrsize: int, budget: _Budget) -> None:
+    """Apply ``RELATIVE`` relocations to ``segments`` (sorted and non-overlapping, see :func:`_kept`)."""
+    relative = _ELF_RELATIVE.get(machine)
+    if relative is None:
+        return
+    entry = struct.Struct(e + ("QQq" if is64 else "IIi"))
+    pack = (e + ("Q" if is64 else "I"))
+    starts = [segment[0] for segment in segments]
+    for section in sections:
+        if section["type"] != 4 or not section["size"]:  # SHT_RELA
+            continue
+        table = _chunk(data, section["offset"], section["size"])
+        for index in range(budget.symbols(len(table) // entry.size)):
+            r_offset, r_info, addend = entry.unpack_from(table, index * entry.size)
+            if (r_info & 0xFFFFFFFF if is64 else r_info & 0xFF) == relative:
+                _write(segments, starts, r_offset, struct.pack(pack, addend & ((1 << (8 * ptrsize)) - 1)))
+
+
+def _elf_symbols(data: bytes, e: str, is64: bool, sections: List[Dict], relocatable: bool,
+                 budget: _Budget) -> Tuple[SymbolHint, ...]:
+    symbols: List[SymbolHint] = []
+    entry = struct.Struct(e + ("IBBHQQ" if is64 else "IIIBBH"))
+    for section in sections:
+        if section["type"] not in (2, 11) or not 0 <= section["link"] < len(sections):
+            continue
+        table = _chunk(data, section["offset"], section["size"])
+        strtab_section = sections[section["link"]]
+        strings = _chunk(data, strtab_section["offset"], strtab_section["size"])
+        for index in range(1, 1 + budget.symbols(len(table) // entry.size - 1)):
+            fields = entry.unpack_from(table, index * entry.size)
+            if is64:
+                name, _info, _other, shndx, value, size = fields
+            else:
+                name, value, size, _info, _other, shndx = fields
+            if shndx == 0 or shndx >= 0xFF00 or not name:
+                continue
+            if relocatable and shndx < len(sections):
+                value += sections[shndx]["addr"]
+            text = _cstr(strings, name)
+            if text:
+                symbols.append(SymbolHint(text, value, size))
+    return tuple(symbols)
+
+
+# --------------------------------------------------------------------------- PE
+
+
+def load_pe(data: bytes) -> LoadedBinary:
+    if data[:2] != b"MZ":
+        raise ParseError("not a PE file", 0)
+    (pe_offset,) = _unpack("<I", data, 0x3C)
+    if _chunk(data, pe_offset, 4) != b"PE\x00\x00":
+        raise ParseError("no PE signature", pe_offset)
+    machine, nsections, _stamp, symtab, nsymbols, optsize, _characteristics = _unpack("<HHIIIHH", data, pe_offset + 4)
+    optional = pe_offset + 24
+    (magic,) = _unpack("<H", data, optional)
+    if magic == 0x20B:
+        (image_base,) = _unpack("<Q", data, optional + 24)
+        ptrsize = 8
+    elif magic == 0x10B:
+        (image_base,) = _unpack("<I", data, optional + 28)
+        ptrsize = 4
+    else:
+        raise ParseError("unknown PE optional header", optional)
+    (header_size,) = _unpack("<I", data, optional + 60)
+    strings = b""
+    if symtab and nsymbols:
+        string_offset = symtab + nsymbols * 18
+        if string_offset + 4 <= len(data):
+            (string_size,) = _unpack("<I", data, string_offset)
+            strings = _chunk(data, string_offset, max(0, min(string_size, len(data) - string_offset)))
+    budget = _Budget(len(data))
+    regions = [Region(image_base, bytes(budget.body(data, 0, min(header_size, len(data)), 0)), "headers")]
+    hints = []
+    table = optional + optsize
+    section_starts = {}
+    for index in range(min(nsections, MAX_HEADERS)):
+        raw_name, vsize, va, raw_size, raw_ptr, _r, _l, _nr, _nl, flags = _unpack("<8sIIIIIIHHI", data,
+                                                                                 table + index * 40)
+        name = raw_name.rstrip(b"\x00").decode("utf-8", "replace")
+        digits = name[1:]
+        if name.startswith("/") and digits.isascii() and digits.isdigit():  # "/123": a long name in the strings
+            name = _cstr(strings, int(digits)) or name
+        size = vsize or raw_size
+        body = bytes(budget.body(data, raw_ptr, min(raw_size, size) if raw_ptr else 0, size))
+        start = image_base + va
+        section_starts[index + 1] = start
+        regions.append(Region(start, body, name, bool(flags & 0x40000000), bool(flags & 0x80000000),
+                              bool(flags & 0x20000000)))
+        hints.append(SectionHint(name, start, start + size))
+    symbols = _coff_symbols(data, symtab, nsymbols, strings, section_starts)
+    return LoadedBinary(MemoryImage(regions, ptrsize=ptrsize), tuple(hints), symbols, "pe",
+                        _PE_MACHINES.get(machine, f"pe-{machine:#x}"))
+
+
+def _coff_symbols(data: bytes, symtab: int, count: int, strings: bytes,
+                  section_starts: Dict[int, int]) -> Tuple[SymbolHint, ...]:
+    symbols: List[SymbolHint] = []
+    index = 0
+    while symtab and index < min(count, MAX_SYMBOLS):
+        offset = symtab + index * 18
+        if offset + 18 > len(data):
+            break
+        raw_name, value, section, _type, _storage, aux = struct.unpack_from("<8sIhHBB", data, offset)
+        if raw_name[:4] == b"\x00\x00\x00\x00":
+            name = _cstr(strings, struct.unpack_from("<I", raw_name, 4)[0])
+        else:
+            name = raw_name.rstrip(b"\x00").decode("utf-8", "replace")
+        if section > 0 and section in section_starts and name:
+            symbols.append(SymbolHint(name, section_starts[section] + value))
+        index += 1 + aux
+    return tuple(symbols)
+
+
+# --------------------------------------------------------------------------- Mach-O
+
+
+_FAT_MAGICS = (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+
+
+def load_macho(data: bytes, arch: Optional[str] = None) -> LoadedBinary:
+    """Map a thin Mach-O file, or one slice of a universal file (``arch``, else the first slice)."""
+    magic = data[:4]
+    if magic in _FAT_MAGICS:
+        wide = magic == b"\xca\xfe\xba\xbf"
+        (count,) = _unpack(">I", data, 4)
+        slices = []
+        for index in range(min(count, 64)):
+            if wide:
+                cpu, _sub, offset, size, _align, _reserved = _unpack(">IIQQII", data, 8 + index * 32)
+            else:
+                cpu, _sub, offset, size, _align = _unpack(">IIIII", data, 8 + index * 20)
+            slices.append((_MACHO_CPUS.get(cpu, ""), offset, size))
+        chosen = next((s for s in slices if arch is not None and s[0] == arch), slices[0] if slices else None)
+        if chosen is None:
+            raise ParseError("empty universal binary", 0)
+        inner = _chunk(data, chosen[1], chosen[2])
+        if inner[:4] in _FAT_MAGICS:  # a slice is a thin file; another universal header would recurse forever
+            raise ParseError("a universal binary inside a universal binary", chosen[1])
+        return load_macho(inner)
+    if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):
+        e = "<"
+    elif magic in (b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
+        e = ">"
+    else:
+        raise ParseError("not a Mach-O file", 0)
+    is64 = magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
+    _magic, cpu, _sub, _filetype, ncmds, _sizeofcmds, _flags = _unpack(e + "IiiIIII", data, 0)
+    offset = 32 if is64 else 28
+    budget = _Budget(len(data))
+    regions: List[Region] = []
+    hints: List[SectionHint] = []
+    symbols: Optional[Tuple[SymbolHint, ...]] = None
+    for _index in range(min(ncmds, MAX_HEADERS)):
+        cmd, size = _unpack(e + "II", data, offset)
+        if size < 8:
+            raise ParseError("malformed load command", offset)
+        if cmd in (0x1, 0x19):
+            self_regions, self_hints = _macho_segment(data, e, offset, size, cmd == 0x19, budget)
+            regions += self_regions
+            hints += self_hints
+        elif cmd == 0x2 and symbols is None:  # a file has one symbol table
+            symbols = _macho_symbols(data, e, offset, is64)
+        offset += size
+    return LoadedBinary(MemoryImage(regions, ptrsize=8 if is64 else 4, big_endian=e == ">"), tuple(hints),
+                        symbols or (), "macho", _MACHO_CPUS.get(cpu & 0xFFFFFFFF, f"macho-{cpu:#x}"))
+
+
+def _macho_segment(data: bytes, e: str, offset: int, command_size: int, is64: bool,
+                   budget: _Budget) -> Tuple[List[Region], List[SectionHint]]:
+    if is64:
+        (_c, _s, segname, vmaddr, vmsize, fileoff, filesize, _maxprot, initprot, nsects,
+         _flags) = _unpack(e + "II16sQQQQiiII", data, offset)
+        section_fmt, section_size, header = e + "16s16sQQIIIIIIII", 80, 72
+    else:
+        (_c, _s, segname, vmaddr, vmsize, fileoff, filesize, _maxprot, initprot, nsects,
+         _flags) = _unpack(e + "II16sIIIIiiII", data, offset)
+        section_fmt, section_size, header = e + "16s16sIIIIIIII", 68, 56
+    segment = segname.rstrip(b"\x00").decode("utf-8", "replace")
+    hints = []
+    # the section headers follow the segment command inside it
+    for index in range(min(nsects, max(0, command_size - header) // section_size, MAX_HEADERS)):
+        fields = _unpack(section_fmt, data, offset + header + index * section_size)
+        sectname = fields[0].rstrip(b"\x00").decode("utf-8", "replace")
+        owner = fields[1].rstrip(b"\x00").decode("utf-8", "replace") or segment
+        hints.append(SectionHint(f"{owner},{sectname}", fields[2], fields[2] + fields[3]))
+    regions = []
+    if vmsize:
+        # an inaccessible segment (__PAGEZERO) maps no zero fill
+        memsize = vmsize if initprot & 1 else min(filesize, vmsize)
+        body = bytes(budget.body(data, fileoff, min(filesize, vmsize), memsize))
+        regions.append(Region(vmaddr, body, segment, bool(initprot & 1), bool(initprot & 2), bool(initprot & 4)))
+    return regions, hints
+
+
+def _macho_symbols(data: bytes, e: str, offset: int, is64: bool) -> Tuple[SymbolHint, ...]:
+    _cmd, _size, symoff, nsyms, stroff, strsize = _unpack(e + "IIIIII", data, offset)
+    strings = _chunk(data, stroff, strsize)
+    entry = struct.Struct(e + ("IBBHQ" if is64 else "IBBHI"))
+    table = _chunk(data, symoff, min(nsyms, MAX_SYMBOLS) * entry.size)
+    symbols = []
+    for index in range(len(table) // entry.size):
+        strx, n_type, _sect, _desc, value = entry.unpack_from(table, index * entry.size)
+        if n_type & 0xE0 or (n_type & 0x0E) != 0x0E:
+            continue  # debugging entries and symbols that are not defined in a section
+        name = _cstr(strings, strx)
+        if name:
+            symbols.append(SymbolHint(name, value))
+    return tuple(symbols)

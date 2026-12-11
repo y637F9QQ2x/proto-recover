@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package fixtures.p3;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/any.proto";
+
+option go_package = "example.com/fixtures/p3;p3";
+
+enum Color {
+  option allow_alias = true;
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  COLOR_CRIMSON = 1;
+  COLOR_BLUE = 2;
+  COLOR_NEGATIVE = -1;
+}
+
+message Status {
+  int32 code = 1;
+  string message = 2;
+}
+
+message Option {
+  string optional = 1;
+}
+
+message Outer {
+  message Status {
+    bool nested = 1;
+  }
+  Status inner_status = 1;
+  .fixtures.p3.Status outer_status = 2;
+  optional string maybe = 3;
+  optional int32 maybe_number = 4;
+  repeated int32 unpacked = 5 [packed = false];
+  repeated int32 packed = 6;
+  map<string, Status> by_name = 7;
+  map<int32, Color> colors = 8;
+  map<bool, bytes> flags = 9;
+  oneof payload {
+    string text = 10;
+    google.protobuf.Any any = 11;
+    Option option = 12;
+  }
+  google.protobuf.Timestamp when = 13 [json_name = "timestamp"];
+  Color color = 14;
+  repeated Outer children = 15;
+  string message = 16;
+  int64 optional = 17;
+  reserved 20 to 25, 30;
+  reserved "removed";
+  enum Inner {
+    INNER_UNSPECIFIED = 0;
+    INNER_ONE = 1;
+  }
+  Inner inner = 18;
+  oneof other {
+    int32 x = 19;
+    sint64 y = 26;
+  }
+}
+
+service Streamer {
+  rpc Unary(Outer) returns (Status);
+  rpc ServerStream(google.protobuf.Empty) returns (stream Outer);
+  rpc ClientStream(stream Outer) returns (google.protobuf.Empty);
+  rpc Bidi(stream Status) returns (stream Status);
+}

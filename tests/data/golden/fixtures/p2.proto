@@ -1,0 +1,127 @@
+syntax = "proto2";
+
+package fixtures.p2;
+
+import "fixtures/opts.proto";
+import public "fixtures/base.proto";
+
+option java_package = "com.example.fixtures.proto";
+option java_outer_classname = "P2Proto";
+option optimize_for = SPEED;
+option java_multiple_files = true;
+option go_package = "example.com/fixtures/p2;p2";
+option cc_enable_arenas = true;
+option objc_class_prefix = "FXP";
+option csharp_namespace = "Fixtures.P2";
+option swift_prefix = "FX";
+option php_namespace = "Fixtures\\P2";
+option ruby_package = "Fixtures::P2";
+option (fixtures.opts.file_tag) = "kitchen-sink";
+
+message Kitchen {
+  option (fixtures.opts.msg_level) = 3;
+  option (fixtures.opts.meta) = { author: "fixture" versions: 1 versions: 2 kind: KIND_SECRET inner { flag: true } };
+  required int64 id = 1;
+  optional string name = 2 [default = "say \"hi\"\\\n\001\303\251"];
+  optional bytes raw = 3 [default = "\000\001\377abc"];
+  optional Status status = 4 [default = STATUS_OK];
+  optional float ratio = 5 [default = inf];
+  optional double scale = 6 [default = -inf];
+  optional double nothing = 7 [default = nan];
+  optional int64 min64 = 8 [default = -9223372036854775808];
+  optional uint64 max64 = 9 [default = 18446744073709551615];
+  optional bool flag = 10 [default = true];
+  optional sint32 delta = 11 [default = -7];
+  optional fixed32 crc = 12 [default = 4294967295];
+  optional double pi = 13 [default = 3.14159];
+  optional float tiny = 14 [default = 1e-30];
+  repeated int32 packed_values = 15 [packed = true];
+  repeated sfixed64 plain_values = 16;
+  optional string legacy = 17 [json_name = "legacyName", deprecated = true];
+  optional string cord = 18 [ctype = CORD];
+  optional int64 big_id = 19 [jstype = JS_STRING];
+  optional Inner lazy_inner = 20 [lazy = true];
+  optional string secret = 21 [(fixtures.opts.sensitive) = true, (fixtures.opts.aliases) = "pw", (fixtures.opts.aliases) = "pass", (fixtures.opts.kind) = KIND_SECRET];
+  optional double weighted = 22 [(fixtures.opts.weight) = 0.5, (fixtures.opts.delta) = -42, (fixtures.opts.crc) = 3735928559, (fixtures.opts.blob) = "\001\002", (fixtures.opts.ratio) = 1.5, (fixtures.opts.big) = -9000000000];
+  optional fixtures.base.Base base = 23;
+  optional fixtures.base.Level level = 24 [default = LEVEL_HIGH];
+  map<string, int32> counts = 25;
+  map<int64, Inner> inners = 26;
+  map<uint32, Status> statuses = 27;
+  optional group Result = 30 {
+    required string url = 31;
+    optional string title = 32;
+  }
+  repeated group Entry = 33 {
+    optional int32 key = 34;
+  }
+  oneof choice {
+    option (fixtures.opts.oneof_doc) = "pick one";
+    string text = 40;
+    int32 number = 41;
+    Inner inner_choice = 42;
+    group Grouped = 43 {
+      optional int32 g = 44;
+    }
+  }
+
+  message Inner {
+    enum Mode {
+      MODE_A = 0;
+      MODE_B = 1;
+    }
+    optional int32 value = 1;
+    optional Mode mode = 2;
+  }
+  extensions 100 to 199;
+  extensions 1000 to max;
+
+  extend Kitchen {
+    optional string nested_ext = 150;
+  }
+  reserved 50, 60 to 70;
+  reserved "old_field", "older_field";
+}
+
+message Wire {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+
+message WireItem {
+  optional int32 x = 1;
+
+  extend Wire {
+    optional WireItem item = 1000;
+  }
+}
+
+enum Status {
+  option allow_alias = true;
+  option (fixtures.opts.closed_world) = true;
+  STATUS_UNKNOWN = 0;
+  STATUS_OK = 1;
+  STATUS_FINE = 1 [(fixtures.opts.label) = "alias of OK"];
+  STATUS_BAD = -2 [deprecated = true];
+  reserved 5, 10 to 20, 100 to max;
+  reserved "STATUS_OLD", "STATUS_GONE";
+}
+
+extend Kitchen {
+  optional int32 file_ext = 101;
+  repeated string tags = 102;
+}
+
+service KitchenService {
+  option deprecated = true;
+  option (fixtures.opts.owner) = "team-fixtures";
+  rpc Get(Kitchen) returns (Kitchen);
+  rpc Watch(Kitchen) returns (stream Kitchen) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+    option (fixtures.opts.timeout_ms) = 1500;
+  }
+  rpc Upload(stream Kitchen.Inner) returns (fixtures.base.Base);
+  rpc Chat(stream Kitchen) returns (stream Kitchen) {
+    option deprecated = true;
+  }
+}

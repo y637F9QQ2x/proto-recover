@@ -1,0 +1,877 @@
+{
+ "clang_mimic_arm64_macho.o": {
+  "arch": "aarch64",
+  "files": {
+   "fixtures/p2.proto": {
+    "address": 0,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fp2_2eproto",
+    "method": "symbol",
+    "size": 2832
+   }
+  },
+  "format": "macho",
+  "labels": {
+   "fixtures/p2.proto": {}
+  },
+  "original_sha256": "527f3beed0c5ccc17830c5f8923408350379672eda30d451bf2b7f49eaff1bb5",
+  "original_size": 3632,
+  "reduced_sha256": "527f3beed0c5ccc17830c5f8923408350379672eda30d451bf2b7f49eaff1bb5"
+ },
+ "cpp_protobuf321_x86_64.elf": {
+  "arch": "x86_64",
+  "files": {
+   "fixtures/base.proto": {
+    "address": 379968,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fbase_2eproto",
+    "method": "section",
+    "size": 110
+   },
+   "fixtures/legacy.proto": {
+    "address": 380160,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2flegacy_2eproto",
+    "method": "section",
+    "size": 541
+   },
+   "fixtures/opts.proto": {
+    "address": 380928,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fopts_2eproto",
+    "method": "section",
+    "size": 1197
+   },
+   "fixtures/p2.proto": {
+    "address": 382272,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fp2_2eproto",
+    "method": "section",
+    "size": 2481
+   },
+   "fixtures/p3.proto": {
+    "address": 385568,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fp3_2eproto",
+    "method": "section",
+    "size": 1562
+   },
+   "ten1.proto": {
+    "address": 387680,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_ten1_2eproto",
+    "method": "section",
+    "size": 41
+   }
+  },
+  "format": "elf",
+  "labels": {
+   "fixtures/base.proto": {
+    "instances": [
+     [
+      471168,
+      "fixtures::base::Base",
+      true,
+      "_ZN8fixtures4base23_Base_default_instance_E"
+     ]
+    ],
+    "table": 471072,
+    "table_symbol": "descriptor_table_fixtures_2fbase_2eproto"
+   },
+   "fixtures/legacy.proto": {
+    "instances": [
+     [
+      471648,
+      "fixtures::legacy::Request_WeightsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures6legacy48_Request_WeightsEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      471392,
+      "fixtures::legacy::Request_Nested",
+      true,
+      "_ZN8fixtures6legacy33_Request_Nested_default_instance_E"
+     ],
+     [
+      471456,
+      "fixtures::legacy::Request",
+      true,
+      "_ZN8fixtures6legacy26_Request_default_instance_E"
+     ],
+     [
+      471328,
+      "fixtures::legacy::Response",
+      true,
+      "_ZN8fixtures6legacy27_Response_default_instance_E"
+     ]
+    ],
+    "table": 471232,
+    "table_symbol": "descriptor_table_fixtures_2flegacy_2eproto"
+   },
+   "fixtures/opts.proto": {
+    "instances": [
+     [
+      471808,
+      "fixtures::opts::Meta_Inner",
+      true,
+      "_ZN8fixtures4opts29_Meta_Inner_default_instance_E"
+     ],
+     [
+      471840,
+      "fixtures::opts::Meta",
+      true,
+      "_ZN8fixtures4opts23_Meta_default_instance_E"
+     ]
+    ],
+    "table": 471712,
+    "table_symbol": "descriptor_table_fixtures_2fopts_2eproto"
+   },
+   "fixtures/p2.proto": {
+    "instances": [
+     [
+      473152,
+      "fixtures::p2::Kitchen_CountsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p247_Kitchen_CountsEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      472352,
+      "fixtures::p2::Kitchen_InnersEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p247_Kitchen_InnersEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      472320,
+      "fixtures::p2::Kitchen_StatusesEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p249_Kitchen_StatusesEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      473088,
+      "fixtures::p2::Kitchen_Result",
+      true,
+      "_ZN8fixtures2p233_Kitchen_Result_default_instance_E"
+     ],
+     [
+      472288,
+      "fixtures::p2::Kitchen_Entry",
+      true,
+      "_ZN8fixtures2p232_Kitchen_Entry_default_instance_E"
+     ],
+     [
+      472256,
+      "fixtures::p2::Kitchen_Grouped",
+      true,
+      "_ZN8fixtures2p234_Kitchen_Grouped_default_instance_E"
+     ],
+     [
+      472224,
+      "fixtures::p2::Kitchen_Inner",
+      true,
+      "_ZN8fixtures2p232_Kitchen_Inner_default_instance_E"
+     ],
+     [
+      472416,
+      "fixtures::p2::Kitchen",
+      true,
+      "_ZN8fixtures2p226_Kitchen_default_instance_E"
+     ],
+     [
+      472160,
+      "fixtures::p2::Wire",
+      true,
+      "_ZN8fixtures2p223_Wire_default_instance_E"
+     ],
+     [
+      472128,
+      "fixtures::p2::WireItem",
+      true,
+      "_ZN8fixtures2p227_WireItem_default_instance_E"
+     ]
+    ],
+    "table": 472032,
+    "table_symbol": "descriptor_table_fixtures_2fp2_2eproto"
+   },
+   "fixtures/p3.proto": {
+    "instances": [
+     [
+      474048,
+      "fixtures::p3::Status",
+      true,
+      "_ZN8fixtures2p325_Status_default_instance_E"
+     ],
+     [
+      474016,
+      "fixtures::p3::Option",
+      true,
+      "_ZN8fixtures2p325_Option_default_instance_E"
+     ],
+     [
+      473312,
+      "fixtures::p3::Outer_Status",
+      true,
+      "_ZN8fixtures2p331_Outer_Status_default_instance_E"
+     ],
+     [
+      473952,
+      "fixtures::p3::Outer_ByNameEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p345_Outer_ByNameEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      473280,
+      "fixtures::p3::Outer_ColorsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p345_Outer_ColorsEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      473888,
+      "fixtures::p3::Outer_FlagsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p344_Outer_FlagsEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      473344,
+      "fixtures::p3::Outer",
+      true,
+      "_ZN8fixtures2p324_Outer_default_instance_E"
+     ]
+    ],
+    "table": 473184,
+    "table_symbol": "descriptor_table_fixtures_2fp3_2eproto"
+   },
+   "ten1.proto": {
+    "instances": [
+     [
+      474176,
+      "ten::T",
+      true,
+      "_ZN3ten20_T_default_instance_E"
+     ]
+    ],
+    "table": 474080,
+    "table_symbol": "descriptor_table_ten1_2eproto"
+   }
+  },
+  "original_sha256": "42ee13f5adc3b95aee5c8bfdaa0aca032a504893101441ecf98b69a59bf7dab2",
+  "original_size": 666224,
+  "reduced_sha256": "83f610d27aa85adcfd833288159bf78e541e197642d92eaff5fe8679ec2645b3"
+ },
+ "cpp_protobuf36_x86_64.elf": {
+  "arch": "x86_64",
+  "files": {
+   "fixtures/base.proto": {
+    "address": 239648,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fbase_2eproto",
+    "method": "section",
+    "size": 110
+   },
+   "fixtures/deeply/nested/directory_with_a_rather_long_name_to_force_two_byte_lengths/and_some_more_padding_here_xxxxxxxx/long.proto": {
+    "address": 239808,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fdeeply_2fnested_2fdirectory_5fwith_5fa_5frather_5flong_5fname_5fto_5fforce_5ftwo_5fbyte_5flengths_2fand_5fsome_5fmore_5fpadding_5fhere_5fxxxxxxxx_2flong_2eproto",
+    "method": "section",
+    "size": 182
+   },
+   "fixtures/ed2023.proto": {
+    "address": 240032,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fed2023_2eproto",
+    "method": "section",
+    "size": 935
+   },
+   "fixtures/ed2024.proto": {
+    "address": 241248,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fed2024_2eproto",
+    "method": "section",
+    "size": 275
+   },
+   "fixtures/legacy.proto": {
+    "address": 241664,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2flegacy_2eproto",
+    "method": "section",
+    "size": 541
+   },
+   "fixtures/opts.proto": {
+    "address": 242400,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fopts_2eproto",
+    "method": "section",
+    "size": 1197
+   },
+   "fixtures/p2.proto": {
+    "address": 243680,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fp2_2eproto",
+    "method": "section",
+    "size": 2481
+   },
+   "fixtures/p3.proto": {
+    "address": 246784,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fp3_2eproto",
+    "method": "section",
+    "size": 1562
+   },
+   "ten1.proto": {
+    "address": 248768,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_ten1_2eproto",
+    "method": "section",
+    "size": 41
+   }
+  },
+  "format": "elf",
+  "labels": {
+   "fixtures/base.proto": {
+    "instances": [
+     [
+      315520,
+      "fixtures::base::Base",
+      true,
+      "_ZN8fixtures4base13Base_globals_E"
+     ]
+    ],
+    "table": 315584,
+    "table_symbol": "descriptor_table_fixtures_2fbase_2eproto"
+   },
+   "fixtures/deeply/nested/directory_with_a_rather_long_name_to_force_two_byte_lengths/and_some_more_padding_here_xxxxxxxx/long.proto": {
+    "instances": [
+     [
+      315872,
+      "fixtures::long_::LongPath",
+      true,
+      "_ZN8fixtures5long_17LongPath_globals_E"
+     ]
+    ],
+    "table": 315776,
+    "table_symbol": "descriptor_table_fixtures_2fdeeply_2fnested_2fdirectory_5fwith_5fa_5frather_5flong_5fname_5fto_5fforce_5ftwo_5fbyte_5flengths_2fand_5fsome_5fmore_5fpadding_5fhere_5fxxxxxxxx_2flong_2eproto"
+   },
+   "fixtures/ed2023.proto": {
+    "instances": [
+     [
+      316096,
+      "fixtures::ed::Sub",
+      true,
+      "_ZN8fixtures2ed12Sub_globals_E"
+     ],
+     [
+      316704,
+      "fixtures::ed::Thing_SubsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2ed33Thing_SubsEntry_DoNotUse_globals_E"
+     ],
+     [
+      316512,
+      "fixtures::ed::Thing",
+      true,
+      "_ZN8fixtures2ed14Thing_globals_E"
+     ],
+     [
+      316064,
+      "fixtures::ed::Relaxed",
+      true,
+      "_ZN8fixtures2ed16Relaxed_globals_E"
+     ]
+    ],
+    "table": 315968,
+    "table_symbol": "descriptor_table_fixtures_2fed2023_2eproto"
+   },
+   "fixtures/ed2024.proto": {
+    "instances": [
+     [
+      317056,
+      "fixtures::ed24::Visible_Hidden",
+      true,
+      "_ZN8fixtures4ed2423Visible_Hidden_globals_E"
+     ],
+     [
+      317184,
+      "fixtures::ed24::Visible",
+      true,
+      "_ZN8fixtures4ed2416Visible_globals_E"
+     ],
+     [
+      317248,
+      "fixtures::ed24::Plain",
+      true,
+      "_ZN8fixtures4ed2414Plain_globals_E"
+     ]
+    ],
+    "table": 317088,
+    "table_symbol": "descriptor_table_fixtures_2fed2024_2eproto"
+   },
+   "fixtures/legacy.proto": {
+    "instances": [
+     [
+      317760,
+      "fixtures::legacy::Request_WeightsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures6legacy38Request_WeightsEntry_DoNotUse_globals_E"
+     ],
+     [
+      317984,
+      "fixtures::legacy::Request_Nested",
+      true,
+      "_ZN8fixtures6legacy23Request_Nested_globals_E"
+     ],
+     [
+      317664,
+      "fixtures::legacy::Request",
+      true,
+      "_ZN8fixtures6legacy16Request_globals_E"
+     ],
+     [
+      317920,
+      "fixtures::legacy::Response",
+      true,
+      "_ZN8fixtures6legacy17Response_globals_E"
+     ]
+    ],
+    "table": 317824,
+    "table_symbol": "descriptor_table_fixtures_2flegacy_2eproto"
+   },
+   "fixtures/opts.proto": {
+    "instances": [
+     [
+      318368,
+      "fixtures::opts::Meta_Inner",
+      true,
+      "_ZN8fixtures4opts19Meta_Inner_globals_E"
+     ],
+     [
+      318592,
+      "fixtures::opts::Meta",
+      true,
+      "_ZN8fixtures4opts13Meta_globals_E"
+     ]
+    ],
+    "table": 318272,
+    "table_symbol": "descriptor_table_fixtures_2fopts_2eproto"
+   },
+   "fixtures/p2.proto": {
+    "instances": [
+     [
+      320608,
+      "fixtures::p2::Kitchen_CountsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p237Kitchen_CountsEntry_DoNotUse_globals_E"
+     ],
+     [
+      318976,
+      "fixtures::p2::Kitchen_InnersEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p237Kitchen_InnersEntry_DoNotUse_globals_E"
+     ],
+     [
+      319136,
+      "fixtures::p2::Kitchen_StatusesEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p239Kitchen_StatusesEntry_DoNotUse_globals_E"
+     ],
+     [
+      320672,
+      "fixtures::p2::Kitchen_Result",
+      true,
+      "_ZN8fixtures2p223Kitchen_Result_globals_E"
+     ],
+     [
+      319040,
+      "fixtures::p2::Kitchen_Entry",
+      true,
+      "_ZN8fixtures2p222Kitchen_Entry_globals_E"
+     ],
+     [
+      319072,
+      "fixtures::p2::Kitchen_Grouped",
+      true,
+      "_ZN8fixtures2p224Kitchen_Grouped_globals_E"
+     ],
+     [
+      319104,
+      "fixtures::p2::Kitchen_Inner",
+      true,
+      "_ZN8fixtures2p222Kitchen_Inner_globals_E"
+     ],
+     [
+      320224,
+      "fixtures::p2::Kitchen",
+      true,
+      "_ZN8fixtures2p216Kitchen_globals_E"
+     ],
+     [
+      319168,
+      "fixtures::p2::Wire",
+      true,
+      "_ZN8fixtures2p213Wire_globals_E"
+     ],
+     [
+      319232,
+      "fixtures::p2::WireItem",
+      true,
+      "_ZN8fixtures2p217WireItem_globals_E"
+     ]
+    ],
+    "table": 318880,
+    "table_symbol": "descriptor_table_fixtures_2fp2_2eproto"
+   },
+   "fixtures/p3.proto": {
+    "instances": [
+     [
+      321856,
+      "fixtures::p3::Status",
+      true,
+      "_ZN8fixtures2p315Status_globals_E"
+     ],
+     [
+      321760,
+      "fixtures::p3::Option",
+      true,
+      "_ZN8fixtures2p315Option_globals_E"
+     ],
+     [
+      322048,
+      "fixtures::p3::Outer_Status",
+      true,
+      "_ZN8fixtures2p321Outer_Status_globals_E"
+     ],
+     [
+      321696,
+      "fixtures::p3::Outer_ByNameEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p335Outer_ByNameEntry_DoNotUse_globals_E"
+     ],
+     [
+      322016,
+      "fixtures::p3::Outer_ColorsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p335Outer_ColorsEntry_DoNotUse_globals_E"
+     ],
+     [
+      321792,
+      "fixtures::p3::Outer_FlagsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p334Outer_FlagsEntry_DoNotUse_globals_E"
+     ],
+     [
+      321408,
+      "fixtures::p3::Outer",
+      true,
+      "_ZN8fixtures2p314Outer_globals_E"
+     ]
+    ],
+    "table": 321920,
+    "table_symbol": "descriptor_table_fixtures_2fp3_2eproto"
+   },
+   "ten1.proto": {
+    "instances": [
+     [
+      322176,
+      "ten::T",
+      true,
+      "_ZN3ten10T_globals_E"
+     ]
+    ],
+    "table": 322208,
+    "table_symbol": "descriptor_table_ten1_2eproto"
+   }
+  },
+  "original_sha256": "83b1536f0e2c843e75ed1c8750a72a7c1e1112448e4a622c5526b7ea91ee49a0",
+  "original_size": 447616,
+  "reduced_sha256": "c78897139f7acf1c152fcc78b0378e992cd1897f5c34b327d1e53e71ccfe6787"
+ },
+ "go_golang_protobuf_v1.3.5_x86_64.elf": {
+  "arch": "x86_64",
+  "files": {
+   "fixtures/legacy.proto": {
+    "address": 6372256,
+    "copies": 1,
+    "flavor": "go-legacy",
+    "label": "example.com/fixtures/legacy.fileDescriptor_e536998f61b2aaca",
+    "method": "gzip",
+    "size": 611
+   }
+  },
+  "format": "elf",
+  "labels": {
+   "fixtures/legacy.proto": {}
+  },
+  "original_sha256": "1fbfd4f486e03f5aa7188158d89246622d263146f06bd0cf0dec31c65f5cc3e1",
+  "original_size": 3334320,
+  "reduced_sha256": "ed1dc9e6be532061b0c61b1142b8322bddfee698abd26e7ac153f09e66b6f989"
+ },
+ "go_protobuf_v1.36.12_x86_64.elf": {
+  "arch": "x86_64",
+  "files": {
+   "fixtures/deeply/nested/directory_with_a_rather_long_name_to_force_two_byte_lengths/and_some_more_padding_here_xxxxxxxx/long.proto": {
+    "address": 6337409,
+    "copies": 1,
+    "flavor": "go",
+    "label": "file_fixtures_deeply_nested_directory_with_a_rather_long_name_to_force_two_byte_lengths_and_some_more_padding_here_xxxxxxxx_long_proto_rawDesc",
+    "method": "filename",
+    "size": 189
+   },
+   "fixtures/ed2023.proto": {
+    "address": 6340675,
+    "copies": 1,
+    "flavor": "go",
+    "label": "example.com/fixtures/ed.file_fixtures_ed2023_proto_rawDesc",
+    "method": "filename",
+    "size": 1120
+   },
+   "fixtures/legacy.proto": {
+    "address": 6339196,
+    "copies": 1,
+    "flavor": "go",
+    "label": "example.com/fixtures/legacy.file_fixtures_legacy_proto_rawDesc",
+    "method": "filename",
+    "size": 611
+   },
+   "fixtures/opts.proto": {
+    "address": 6341795,
+    "copies": 1,
+    "flavor": "go",
+    "label": "example.com/fixtures/opts.file_fixtures_opts_proto_rawDesc",
+    "method": "filename",
+    "size": 1371
+   },
+   "fixtures/p3.proto": {
+    "address": 6343166,
+    "copies": 1,
+    "flavor": "go",
+    "label": "example.com/fixtures/p3.file_fixtures_p3_proto_rawDesc",
+    "method": "filename",
+    "size": 1786
+   },
+   "google/protobuf/any.proto": {
+    "address": 6338201,
+    "copies": 1,
+    "flavor": "go",
+    "label": "google.golang.org/protobuf/types/known/anypb.file_google_protobuf_any_proto_rawDesc",
+    "method": "filename",
+    "size": 228
+   },
+   "google/protobuf/cpp_features.proto": {
+    "address": 6339807,
+    "copies": 1,
+    "flavor": "go",
+    "label": "file_google_protobuf_cpp_features_proto_rawDesc",
+    "method": "filename",
+    "size": 868
+   },
+   "google/protobuf/descriptor.proto": {
+    "address": 6344952,
+    "copies": 1,
+    "flavor": "go",
+    "label": "google.golang.org/protobuf/types/descriptorpb.file_google_protobuf_descriptor_proto_rawDesc",
+    "method": "filename",
+    "size": 13575
+   },
+   "google/protobuf/empty.proto": {
+    "address": 6337598,
+    "copies": 1,
+    "flavor": "go",
+    "label": "google.golang.org/protobuf/types/known/emptypb.file_google_protobuf_empty_proto_rawDesc",
+    "method": "filename",
+    "size": 190
+   },
+   "google/protobuf/timestamp.proto": {
+    "address": 6338429,
+    "copies": 1,
+    "flavor": "go",
+    "label": "google.golang.org/protobuf/types/known/timestamppb.file_google_protobuf_timestamp_proto_rawDesc",
+    "method": "filename",
+    "size": 255
+   },
+   "ten1.proto": {
+    "address": 6325473,
+    "copies": 1,
+    "flavor": "go",
+    "label": "file_ten1_proto_rawDesc",
+    "method": "filename",
+    "size": 44
+   }
+  },
+  "format": "elf",
+  "labels": {
+   "fixtures/deeply/nested/directory_with_a_rather_long_name_to_force_two_byte_lengths/and_some_more_padding_here_xxxxxxxx/long.proto": {},
+   "fixtures/ed2023.proto": {
+    "go_types": 7980944,
+    "go_types_symbol": "example.com/fixtures/ed.file_fixtures_ed2023_proto_goTypes"
+   },
+   "fixtures/legacy.proto": {
+    "go_types": 7981008,
+    "go_types_symbol": "example.com/fixtures/legacy.file_fixtures_legacy_proto_goTypes"
+   },
+   "fixtures/opts.proto": {
+    "go_types": 7982896,
+    "go_types_symbol": "example.com/fixtures/opts.file_fixtures_opts_proto_goTypes"
+   },
+   "fixtures/p3.proto": {
+    "go_types": 7981136,
+    "go_types_symbol": "example.com/fixtures/p3.file_fixtures_p3_proto_goTypes"
+   },
+   "google/protobuf/any.proto": {},
+   "google/protobuf/cpp_features.proto": {
+    "go_types": 7982992,
+    "go_types_symbol": "example.com/gen/cppfeatures.file_google_protobuf_cpp_features_proto_goTypes"
+   },
+   "google/protobuf/descriptor.proto": {
+    "go_types": 7983888,
+    "go_types_symbol": "google.golang.org/protobuf/types/descriptorpb.file_google_protobuf_descriptor_proto_goTypes"
+   },
+   "google/protobuf/empty.proto": {},
+   "google/protobuf/timestamp.proto": {},
+   "ten1.proto": {}
+  },
+  "original_sha256": "9f99f9a14ff5666ad4379034b51a114856f6acea97157a97d107d96e5d8472da",
+  "original_size": 5672805,
+  "reduced_sha256": "131d0b4b7fdcb7975c7eb46ef9e1b238fe03e21bdceebf933487026746afa5ea"
+ },
+ "mingw_mimic_x86_64.exe": {
+  "arch": "x86_64",
+  "files": {
+   "fixtures/p3.proto": {
+    "address": 5368725952,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_fixtures_2fp3_2eproto",
+    "method": "symbol",
+    "size": 1786
+   },
+   "ten1.proto": {
+    "address": 5368725728,
+    "copies": 1,
+    "flavor": "cpp",
+    "label": "descriptor_table_protodef_ten1_2eproto",
+    "method": "symbol",
+    "size": 44
+   }
+  },
+  "format": "pe",
+  "labels": {
+   "fixtures/p3.proto": {
+    "instances": [
+     [
+      5368721520,
+      "fixtures::p3::Status",
+      true,
+      "_ZN8fixtures2p325_Status_default_instance_E"
+     ],
+     [
+      5368721504,
+      "fixtures::p3::Option",
+      true,
+      "_ZN8fixtures2p325_Option_default_instance_E"
+     ],
+     [
+      5368721488,
+      "fixtures::p3::Outer_Status",
+      true,
+      "_ZN8fixtures2p331_Outer_Status_default_instance_E"
+     ],
+     [
+      5368721472,
+      "fixtures::p3::Outer_ByNameEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p345_Outer_ByNameEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      5368721456,
+      "fixtures::p3::Outer_ColorsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p345_Outer_ColorsEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      5368721440,
+      "fixtures::p3::Outer_FlagsEntry_DoNotUse",
+      true,
+      "_ZN8fixtures2p344_Outer_FlagsEntry_DoNotUse_default_instance_E"
+     ],
+     [
+      5368721424,
+      "fixtures::p3::Outer",
+      true,
+      "_ZN8fixtures2p324_Outer_default_instance_E"
+     ]
+    ],
+    "table": 5368725792,
+    "table_symbol": "descriptor_table_fixtures_2fp3_2eproto"
+   },
+   "ten1.proto": {
+    "instances": [
+     [
+      5368721408,
+      "ten::T",
+      true,
+      ".data"
+     ]
+    ],
+    "table": 5368725632,
+    "table_symbol": "descriptor_table_ten1_2eproto"
+   }
+  },
+  "original_sha256": "818ee47c3d7b0c388c431c27cbfd285ffd7cf91ad2ca86b1df6a3b018dd0f56a",
+  "original_size": 146343,
+  "reduced_sha256": "2f314761230f5bd04a735d508c6f8c32f67fe57fecbfcbda347f062ef4707d7e"
+ },
+ "python_p2_pb2_pyz_entry.zlib": {
+  "arch": "",
+  "files": {
+   "fixtures/p2.proto": {
+    "address": 0,
+    "copies": 1,
+    "flavor": "python",
+    "label": "serialized_pb_fixtures_2fp2_2eproto",
+    "method": "zlib",
+    "size": 2481
+   }
+  },
+  "format": "raw",
+  "labels": {
+   "fixtures/p2.proto": {}
+  },
+  "original_sha256": "75309360854a51b0841868b81b8d40f99eb9c119ba3b567921619f86158ae43f",
+  "original_size": 3247,
+  "reduced_sha256": "75309360854a51b0841868b81b8d40f99eb9c119ba3b567921619f86158ae43f"
+ },
+ "python_p3_pb2.pyc": {
+  "arch": "",
+  "files": {
+   "fixtures/p3.proto": {
+    "address": 1614,
+    "copies": 1,
+    "flavor": "python",
+    "label": "serialized_pb_fixtures_2fp3_2eproto",
+    "method": "marshal",
+    "size": 1562
+   }
+  },
+  "format": "raw",
+  "labels": {
+   "fixtures/p3.proto": {}
+  },
+  "original_sha256": "5acf2826f9cfa9993401c275291c0d9b6137aa0d4809396698d2f97182f8ca9e",
+  "original_size": 4739,
+  "reduced_sha256": "5acf2826f9cfa9993401c275291c0d9b6137aa0d4809396698d2f97182f8ca9e"
+ }
+}

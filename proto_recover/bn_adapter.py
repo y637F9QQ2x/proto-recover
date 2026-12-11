@@ -1,0 +1,433 @@
+"""Binary Ninja glue: turn a view into core inputs and write what was recovered back as labels."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
+
+import binaryninja as bn
+
+from .core.errors import AnalysisCancelled
+from .core.image import MemoryImage, Region, SectionHint, SymbolHint
+from .core.locate import symbol_kind
+from .core.recover import Recovery, RecoveredFile
+from .core.report import COMMENT_PREFIX, blob_comment, metadata_summary, strip_comment
+
+__all__ = [
+    "LOGGER_NAME", "METADATA_KEY", "TYPE_SOURCE", "ApplyOptions", "ApplySummary", "apply_recovery", "data_refs",
+    "image_from_view", "log", "merge_comment", "remove_comments", "section_hints", "show_message", "show_report",
+    "symbol_hints", "ui_enabled", "view_arch",
+]
+
+LOGGER_NAME = "Protobuf Descriptor Recovery"
+METADATA_KEY = "proto_recover"
+#: Hard cap on the bytes read from a view into the memory image.
+MAX_IMAGE_BYTES = 1 << 31
+MAX_DATA_REFS = 256
+MAX_LOGGED_ERRORS = 20
+TABLE_TYPE = "protobuf_DescriptorTable"
+EFACE_TYPE = "go_eface"
+#: The members every protobuf C++ DescriptorTable has had since 3.12 (later members differ by version),
+#: and the Go interface value goTypes holds.
+TYPE_SOURCE = f"""struct {TABLE_TYPE} {{
+    bool is_initialized;
+    bool is_eager;
+    int32_t size;
+    char* descriptor;
+    char* filename;
+    void* once;
+    struct {TABLE_TYPE}** deps;
+    int32_t num_deps;
+    int32_t num_messages;
+    void* schemas;
+    void** default_instances;
+    uint32_t* offsets;
+}};
+
+struct {EFACE_TYPE} {{
+    void* type;
+    void* data;
+}};
+"""
+
+Progress = Optional[Callable[[str], None]]
+Cancelled = Optional[Callable[[], bool]]
+
+
+# --------------------------------------------------------------------------- logging / UI
+
+
+def log(level: str, message: str) -> None:
+    writer = {"debug": bn.log_debug, "info": bn.log_info, "warn": bn.log_warn, "error": bn.log_error}[level]
+    writer(message, LOGGER_NAME)
+
+
+def ui_enabled() -> bool:
+    check = getattr(bn, "core_ui_enabled", None)
+    try:
+        return bool(check()) if callable(check) else False
+    except Exception:  # a UI probe must never break a command
+        return False
+
+
+def show_message(title: str, text: str, *, error: bool = False, warning: bool = False) -> None:
+    if error:
+        icon = bn.MessageBoxIcon.ErrorIcon
+    elif warning:
+        icon = bn.MessageBoxIcon.WarningIcon
+    else:
+        icon = bn.MessageBoxIcon.InformationIcon
+    bn.show_message_box(title, text, bn.MessageBoxButtonSet.OKButtonSet, icon)
+
+
+def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
+    shower = getattr(bv, "show_markdown_report", None) if bv is not None else None
+    if callable(shower):
+        shower(title, markdown, plaintext)
+    else:
+        bn.show_markdown_report(title, markdown, plaintext)
+
+
+# --------------------------------------------------------------------------- view -> core inputs
+
+
+def view_arch(bv) -> Tuple[int, bool]:
+    """``(pointer size, big endian)`` of the view (8 / little endian when unknown)."""
+    size = getattr(bv, "address_size", None)
+    if size not in (4, 8):
+        size = getattr(getattr(bv, "arch", None), "address_size", None)
+    if size not in (4, 8):
+        size = 8
+    return int(size), getattr(bv, "endianness", None) == bn.Endianness.BigEndian
+
+
+def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
+    """Every readable segment of ``bv`` (the whole view when it has none) as a :class:`MemoryImage`."""
+    ptrsize, big_endian = view_arch(bv)
+    regions: List[Region] = []
+    total = 0
+    spans = [(s.start, s.end, bool(getattr(s, "readable", True)), bool(getattr(s, "writable", False)),
+              bool(getattr(s, "executable", False))) for s in (getattr(bv, "segments", None) or [])]
+    if not spans:
+        spans = [(bv.start, bv.end, True, True, False)]
+    for start, end, readable, writable, executable in spans:
+        length = end - start
+        if length <= 0 or not readable:
+            continue
+        if total + length > max_bytes:
+            log("warn", f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched")
+            continue
+        data = bv.read(start, length) or b""
+        total += len(data)
+        regions.append(Region(start, bytes(data), "", readable, writable, executable))
+    return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian)
+
+
+def section_hints(bv) -> List[SectionHint]:
+    return [SectionHint(str(name), section.start, section.end)
+            for name, section in sorted((getattr(bv, "sections", None) or {}).items())]
+
+
+def symbol_hints(bv) -> List[SymbolHint]:
+    """Symbols that name descriptor data (``descriptor_table_protodef_*``, ``*_rawDesc``, ``fileDescriptor_*``)."""
+    getter = getattr(bv, "get_symbols", None)
+    if not callable(getter):
+        return []
+    hints = []
+    try:
+        symbols = getter()
+    except Exception as exc:  # an API difference must not break the analysis
+        log("debug", f"could not list symbols: {exc}")
+        return []
+    for symbol in symbols or ():
+        name = str(getattr(symbol, "raw_name", None) or getattr(symbol, "name", ""))
+        if symbol_kind(name) is not None:
+            hints.append(SymbolHint(name, int(symbol.address)))
+    return hints
+
+
+def data_refs(bv) -> Callable[[int], List[int]]:
+    """``address -> addresses of data that point at it`` (Binary Ninja's data references)."""
+    def refs(address: int) -> List[int]:
+        getter = getattr(bv, "get_data_refs", None)
+        if not callable(getter):
+            return []
+        try:
+            return list(getter(address, None, MAX_DATA_REFS))
+        except Exception:  # analysis without references
+            return []
+    return refs
+
+
+# --------------------------------------------------------------------------- results -> view
+
+
+@dataclass(frozen=True)
+class ApplyOptions:
+    blobs: bool = True
+    tables: bool = True
+
+
+@dataclass
+class ApplySummary:
+    blobs_typed: int = 0
+    symbols_named: int = 0
+    names_kept: int = 0
+    comments: int = 0
+    tables: int = 0
+    instances: int = 0
+    vtables: int = 0
+    go_tables: int = 0
+    types_defined: int = 0
+    errors: int = 0
+    cancelled: bool = False
+    reverted: bool = False
+
+    def rows(self, options: Optional[ApplyOptions] = None) -> List[Tuple[str, str]]:
+        on = options or ApplyOptions()
+        rows: List[Tuple[str, str]] = []
+        if on.blobs:
+            rows += [("Descriptor blobs typed", str(self.blobs_typed)), ("Comments added or updated", str(self.comments))]
+        if on.tables:
+            rows += [("C++ descriptor tables typed", str(self.tables)),
+                     ("C++ default instances named", str(self.instances)),
+                     ("C++ vtables named", str(self.vtables)),
+                     ("Go goTypes tables typed", str(self.go_tables))]
+        rows += [("Symbols defined", str(self.symbols_named)),
+                 ("Existing names kept", str(self.names_kept)),
+                 (f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", str(self.errors))]
+        return rows
+
+
+class _UndoState:
+    reverted = False
+
+
+@contextmanager
+def _undo_group(bv) -> Iterator[_UndoState]:
+    """One undo step; an exception inside reverts every change made in it (where the API allows)."""
+    state = _UndoState()
+    transaction = getattr(bv, "undoable_transaction", None)
+    if callable(transaction):
+        try:
+            with transaction():
+                yield state
+        except Exception:
+            state.reverted = True
+            raise
+        return
+    begin = getattr(bv, "begin_undo_actions", None)
+    token = begin() if callable(begin) else None
+    try:
+        yield state
+    except Exception:
+        revert = getattr(bv, "revert_undo_actions", None)
+        if callable(revert):
+            revert(token)
+            state.reverted = True
+        else:
+            _commit(bv, token)
+        raise
+    _commit(bv, token)
+
+
+def _commit(bv, token) -> None:
+    commit = getattr(bv, "commit_undo_actions", None)
+    if callable(commit):
+        commit(token)
+
+
+def merge_comment(existing: Optional[str], line: str) -> str:
+    """Replace earlier ``[proto-recover]`` lines of ``existing`` with ``line``; keep everything else."""
+    kept = strip_comment(existing)
+    return f"{kept}\n{line}" if kept else line
+
+
+class _Writer:
+    """Applies labels and counts what happened; one failing label never stops the others."""
+
+    def __init__(self, bv, summary: ApplySummary, cancelled: Cancelled) -> None:
+        self.bv = bv
+        self.summary = summary
+        self.cancelled = cancelled
+        self.named: Dict[str, object] = {}
+
+    def check(self) -> None:
+        if self.cancelled is not None and self.cancelled():
+            raise AnalysisCancelled("cancelled while applying")
+
+    def error(self, text: str) -> None:
+        self.summary.errors += 1
+        if self.summary.errors <= MAX_LOGGED_ERRORS:
+            log("warn", text)
+        elif self.summary.errors == MAX_LOGGED_ERRORS + 1:
+            log("warn", f"more errors follow; only the first {MAX_LOGGED_ERRORS} are logged")
+
+    def symbol(self, address: int, name: str) -> None:
+        try:
+            existing = self.bv.get_symbol_at(address)
+            if existing is not None:
+                if existing.name != name:
+                    self.summary.names_kept += 1
+                return
+            self.bv.define_user_symbol(bn.Symbol(bn.SymbolType.DataSymbol, address, name))
+            self.summary.symbols_named += 1
+        except Exception as exc:
+            self.error(f"could not name {address:#x} {name!r}: {exc}")
+
+    def comment(self, address: int, line: str) -> None:
+        try:
+            existing = self.bv.get_comment_at(address) or ""
+            merged = merge_comment(existing, line)
+            if merged != existing:
+                self.bv.set_comment_at(address, merged)
+                self.summary.comments += 1
+        except Exception as exc:
+            self.error(f"could not comment {address:#x}: {exc}")
+
+    def data_var(self, address: int, type_obj, what: str) -> bool:
+        if type_obj is None:
+            return False
+        try:
+            existing = self.bv.get_data_var_at(address)
+            if existing is not None and not getattr(existing, "auto_discovered", True) and \
+                    str(existing.type) != str(type_obj):
+                return False  # the user typed this data differently
+            self.bv.define_user_data_var(address, type_obj)
+            return True
+        except Exception as exc:
+            self.error(f"could not type {what} at {address:#x}: {exc}")
+            return False
+
+    def named_type(self, name: str):
+        if name not in self.named:
+            try:
+                self.named[name] = self.bv.parse_type_string(f"struct {name}")[0]
+            except Exception:
+                self.named[name] = None
+        return self.named[name]
+
+    def define_types(self) -> None:
+        try:
+            parsed = self.bv.parse_types_from_string(TYPE_SOURCE)
+            for name, type_obj in dict(getattr(parsed, "types", None) or {}).items():
+                self.bv.define_user_type(name, type_obj)
+                self.summary.types_defined += 1
+        except Exception as exc:
+            self.error(f"could not define the descriptor table types: {exc}")
+
+
+def _apply_blob(writer: _Writer, item: RecoveredFile) -> None:
+    for copy in item.copies:
+        writer.check()
+        if copy.compressed:
+            ok = writer.data_var(copy.address, bn.Type.array(bn.Type.int(1, False), copy.stream_size),
+                                 "the compressed descriptor")
+        else:
+            ok = writer.data_var(copy.address, bn.Type.array(bn.Type.char(), copy.size), "the descriptor")
+        if ok:
+            writer.summary.blobs_typed += 1
+        writer.symbol(copy.address, item.label if copy is item.found else f"{item.label}.copy_{copy.address:x}")
+        writer.comment(copy.address, blob_comment(item))
+
+
+def _apply_tables(writer: _Writer, item: RecoveredFile, ptrsize: int) -> None:
+    for table in item.cpp_tables:
+        writer.check()
+        if writer.data_var(table.table.address, writer.named_type(TABLE_TYPE), "the descriptor table"):
+            writer.summary.tables += 1
+        writer.symbol(table.table.address, table.symbol)
+        writer.comment(table.table.address, f"{COMMENT_PREFIX} DescriptorTable of {item.name} "
+                                            f"({table.table.num_messages} messages)")
+        for instance in table.instances:
+            ns, _sep, cls = instance.cpp_class.rpartition("::")
+            name = f"{ns}::_{cls}_default_instance_" if ns else f"_{cls}_default_instance_"
+            writer.symbol(instance.address, name)
+            writer.comment(instance.address, f"{COMMENT_PREFIX} default instance of {instance.message} "
+                                             f"(C++ {instance.cpp_class})")
+            writer.summary.instances += 1
+            if instance.rtti and instance.vtable is not None:
+                writer.symbol(instance.vtable - 2 * ptrsize, f"vtable for {instance.cpp_class}")
+                writer.summary.vtables += 1
+    match = item.go_types
+    if match is not None:
+        writer.check()
+        eface = writer.named_type(EFACE_TYPE)
+        array_type = bn.Type.array(eface, len(match.entries)) if eface is not None else None
+        if writer.data_var(match.array, array_type, "the goTypes array"):
+            writer.summary.go_tables += 1
+        writer.symbol(match.header, item.go_types_label)
+        writer.symbol(match.array, f"{item.go_types_label}_array")
+        writer.comment(match.header, f"{COMMENT_PREFIX} goTypes of {item.name} ({len(match.entries)} types)")
+        for index, (entry, _rtype, _data) in enumerate(match.entries):
+            writer.comment(match.array + 2 * ptrsize * index, f"{COMMENT_PREFIX} goTypes[{index}]: {entry.name} "
+                                                             f"({entry.kind})")
+
+
+def apply_recovery(bv, recovery: Recovery, options: ApplyOptions = ApplyOptions(), *, progress: Progress = None,
+                   cancelled: Cancelled = None, store: bool = True) -> ApplySummary:
+    """Type, name and comment the descriptors (and their tables) in one undo step.
+
+    Existing symbols are kept (only unnamed addresses get names), data the
+    user typed differently is left alone and only ``[proto-recover]``
+    comment lines are replaced.  Cancelling reverts every change of the run
+    where the API allows.  ``store`` keeps a summary of ``recovery`` in the
+    view's metadata (off for a single descriptor decoded by hand).
+    """
+    summary = ApplySummary()
+    writer = _Writer(bv, summary, cancelled)
+    ptrsize, _big = view_arch(bv)
+    state = _UndoState()
+    try:
+        with _undo_group(bv) as state:
+            try:
+                if options.tables and any(f.cpp_tables or f.go_types for f in recovery.files):
+                    writer.define_types()
+                for index, item in enumerate(recovery.files):
+                    if progress is not None and index % 32 == 0:
+                        progress(f"Labeling descriptors ({index}/{len(recovery.files)})")
+                    if options.blobs:
+                        _apply_blob(writer, item)
+                    if options.tables:
+                        _apply_tables(writer, item, ptrsize)
+            except AnalysisCancelled:
+                summary.cancelled = True
+                raise
+    except AnalysisCancelled:
+        summary.reverted = state.reverted
+        log("warn", "cancelled while labeling; every change of this run was undone" if summary.reverted else
+            "cancelled while labeling; the changes made so far are kept (use Undo to revert them)")
+        return summary
+    if store:
+        try:
+            bv.store_metadata(METADATA_KEY, metadata_summary(recovery))
+        except Exception as exc:
+            log("debug", f"could not store metadata: {exc}")
+    return summary
+
+
+def remove_comments(bv, *, progress: Progress = None, cancelled: Cancelled = None) -> int:
+    """Remove every ``[proto-recover]`` comment line (view and function comments) in one undo step."""
+    count = 0
+    with _undo_group(bv):
+        for addr, text in dict(getattr(bv, "address_comments", None) or {}).items():
+            if COMMENT_PREFIX in (text or ""):
+                stripped = strip_comment(text)
+                if stripped != text:
+                    bv.set_comment_at(addr, stripped)
+                    count += 1
+        functions = list(getattr(bv, "functions", None) or [])
+        for index, func in enumerate(functions):
+            if index % 2048 == 0:
+                if cancelled is not None and cancelled():
+                    raise AnalysisCancelled("cancelled while removing comments")
+                if progress is not None and index:
+                    progress(f"Removing comments ({index}/{len(functions)} functions)")
+            for addr, text in dict(getattr(func, "comments", None) or {}).items():
+                if COMMENT_PREFIX in (text or ""):
+                    stripped = strip_comment(text)
+                    if stripped != text:
+                        func.set_comment_at(addr, stripped)
+                        count += 1
+    return count

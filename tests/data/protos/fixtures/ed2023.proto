@@ -1,0 +1,61 @@
+edition = "2023";
+
+package fixtures.ed;
+
+import "google/protobuf/cpp_features.proto";
+import "fixtures/opts.proto";
+
+option features.utf8_validation = NONE;
+option features.(pb.cpp).string_type = VIEW;
+option go_package = "example.com/fixtures/ed;ed";
+
+enum Closed {
+  option features.enum_type = CLOSED;
+  CLOSED_ZERO = 0;
+  CLOSED_ONE = 1;
+}
+
+enum Open {
+  OPEN_ZERO = 0;
+  OPEN_TWO = 2;
+}
+
+message Sub {
+  int32 v = 1;
+}
+
+message Thing {
+  int32 implicit_or_explicit = 1;
+  int32 explicit_one = 2 [features.field_presence = EXPLICIT];
+  int32 implicit_one = 3 [features.field_presence = IMPLICIT];
+  string required_name = 4 [features.field_presence = LEGACY_REQUIRED];
+  Sub delimited = 5 [features.message_encoding = DELIMITED];
+  repeated int32 expanded = 6 [features.repeated_field_encoding = EXPANDED];
+  repeated int32 packed_ints = 7;
+  Closed closed = 8 [default = CLOSED_ONE];
+  Open open = 9;
+  map<string, Sub> subs = 10;
+  oneof which {
+    string a = 11;
+    int64 b = 12;
+  }
+  string legacy_string = 13 [features.(pb.cpp).string_type = STRING];
+  int32 defaulted = 14 [default = 42];
+  bytes data = 15 [(fixtures.opts.sensitive) = true];
+  extensions 100 to 200;
+  reserved 50 to 60;
+  reserved old_name, older_name;
+}
+
+message Relaxed {
+  option features.json_format = LEGACY_BEST_EFFORT;
+  int32 Weird_Name = 1;
+}
+
+extend Thing {
+  string ext_name = 100;
+}
+
+service EdService {
+  rpc Do(Thing) returns (Sub);
+}

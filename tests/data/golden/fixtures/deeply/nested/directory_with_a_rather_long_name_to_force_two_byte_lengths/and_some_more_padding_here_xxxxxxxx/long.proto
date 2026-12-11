@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package fixtures.long;
+
+message LongPath {
+  repeated string parts = 1;
+}

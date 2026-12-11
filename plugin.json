@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Protobuf Descriptor Recovery",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Recover .proto files from embedded descriptors",
+  "longdescription": "Finds the serialized protobuf descriptors (FileDescriptorProto) that C++, Go and Python programs embed, writes them back as .proto files that protoc compiles to the same descriptors, and labels the descriptors and the tables generated next to them.\n\n## Features\n\n- Finds descriptors in the protodesc_cold section of GCC/Clang ELF builds, through descriptor_table_protodef_*, *_rawDesc and fileDescriptor_* symbols, by backing up from .proto file name strings (Mach-O, Windows/MSVC/MinGW, older C++, Go raw descriptors and string constants, Python AddSerializedFile bytes) and inside gzip/zlib streams (golang/protobuf v1, PyInstaller).\n- Writes compilable .proto files for proto2, proto3 and editions (2023, 2024): messages, fields with every option, oneofs, maps, groups, extensions, reserved ranges, enums, services and RPC methods; custom options are resolved through the recovered extensions. Also writes a FileDescriptorSet for protoc --decode and a JSON export.\n- Types and names the descriptor blobs, the C++ DescriptorTable, the default instances (checked against RTTI) and their vtables, and the Go goTypes table (go-recover names the Go types it lists).\n- Reports clearly when there is nothing to recover: protobuf-lite, nanopb, protobuf-c, prost and other runtimes that embed no descriptors are recognized.\n\n## Usage\n\nUse the commands in `Plugins > Protobuf Descriptor Recovery`: Recover .proto Files... (label the view and write the files to a directory), Label Descriptors, Show Report (No Changes), Export Descriptor Set..., Decode Descriptor Here (address context menu) and Remove [proto-recover] Comments. Commands run in the background with Cancel; the changes of a command are one undo step. Settings are under `Settings > Protobuf Descriptor Recovery`.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
