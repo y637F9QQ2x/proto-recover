@@ -88,8 +88,8 @@ def _plausible(field: str, values: List[Any]) -> bool:
     value = values[0] if values else None
     if field in ("name", "dependency", "option_dependency"):
         return all(_plausible_name(v) for v in values)
-    if field == "package":
-        return value == "" or bool(_DOTTED.match(value))
+    if field == "package":  # the length first: the pattern must not run over megabytes
+        return value == "" or (len(value) <= MAX_NAME and bool(_DOTTED.match(value)))
     if field == "syntax":
         return value in SYNTAXES
     if field in ("message_type", "enum_type", "service", "extension"):
@@ -118,8 +118,12 @@ def check_file(file: Message, *, scan: bool) -> Tuple[List[str], List[str]]:
     elif syntax == "editions" and not file.has("edition"):
         soft.append("an editions file without an edition")
     package = file.get("package", "")
-    if package and not _DOTTED.match(package):
+    if package and (len(package) > MAX_NAME or not _DOTTED.match(package)):
         soft.append(f"invalid package name {_short(package)}")
+    for kind in ("dependency", "option_dependency"):
+        bad = [value for value in file.list(kind) if not _plausible_name(value)]
+        if bad:  # one entry per kind: a crafted file can list millions
+            soft.append(f"implausible {kind.replace('_', ' ')} names ({len(bad)}), such as {_short(bad[0])}")
     for kind in ("message_type", "enum_type", "service", "extension"):
         for item in file.messages(kind):
             if not is_identifier(item.get("name")):

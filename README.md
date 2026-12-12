@@ -71,8 +71,9 @@ logger.
   many times over, a blob whose names would cost far more than its own size
   is rejected, and a name lookup costs the length of the names, not that
   times the nesting depth. A search whose rejected candidates use up a
-  decoding budget stops and says so in the report's warnings; ordinary
-  binaries stay far below that budget.
+  decoding budget stops and says so in the report's warnings, and so do the
+  run-wide caps on decompressed output, decoded descriptors and named
+  default instances; ordinary binaries stay far below them.
 
 ## Installation
 
@@ -86,12 +87,12 @@ packages.
 
 | Command | What it does |
 |---|---|
-| Recover .proto Files... | Asks for a directory, labels the view and writes one `.proto` file per descriptor there, plus `descriptor_set.binpb` and `proto-recover.json`. |
-| Label Descriptors | Types, names and comments the descriptors and their C++/Go tables. |
-| Show Report (No Changes) | Lists the descriptors and what was found next to them without changing the view. |
-| Export Descriptor Set... | Saves every descriptor as one `FileDescriptorSet` (`.binpb`, `.pb`, `.protoset`), or the JSON export for a `.json` name. |
-| Decode Descriptor Here | (address context menu) Decodes the descriptor that starts at the address, labels it and shows its `.proto` source. For unusual builds the automatic search misses. |
-| Remove [proto-recover] Comments | Removes every `[proto-recover]` comment line (asks first; other comment text stays). |
+| Plugins > Protobuf Descriptor Recovery > Recover .proto Files... | Asks for a directory, labels the view and writes one `.proto` file per descriptor there, plus `descriptor_set.binpb` and `proto-recover.json`. |
+| Plugins > Protobuf Descriptor Recovery > Label Descriptors | Types, names and comments the descriptors and their C++/Go tables. |
+| Plugins > Protobuf Descriptor Recovery > Show Report (No Changes) | Lists the descriptors and what was found next to them without changing the view. |
+| Plugins > Protobuf Descriptor Recovery > Export Descriptor Set... | Saves every descriptor as one `FileDescriptorSet` (`.binpb`, `.pb`, `.protoset`), or the JSON export for a `.json` name. |
+| Plugins > Protobuf Descriptor Recovery > Decode Descriptor Here | (also in the address context menu) Decodes the descriptor that starts at the address, labels it and shows its `.proto` source. For unusual builds the automatic search misses. |
+| Plugins > Protobuf Descriptor Recovery > Remove [proto-recover] Comments | Removes every `[proto-recover]` comment line (asks first; other comment text stays). |
 
 Notes:
 
@@ -116,22 +117,25 @@ Notes:
 
 Settings:
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `proto_recover.scanCompressed` | true | Also search gzip and zlib streams (golang/protobuf v1, PyInstaller). |
-| `proto_recover.scanNames` | true | Find descriptors outside a `protodesc_cold` section from their `.proto` file names. |
-| `proto_recover.labelTables` | true | Find and label the C++ descriptor tables, default instances and vtables, and the Go goTypes tables. |
-| `proto_recover.shortTypeNames` | true | Write type names as short as scoping allows; off writes every type as `.package.Type`. |
-| `proto_recover.exportWellKnown` | false | Also write protoc's own `google/protobuf/*.proto` files when they were recovered. |
-| `proto_recover.writeExtras` | true | Write `descriptor_set.binpb` and `proto-recover.json` next to the `.proto` files. |
-| `proto_recover.showReport` | true | Show a Markdown report after a command. |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `proto_recover.scanCompressed` | Search compressed streams | true | Also search gzip and zlib streams (golang/protobuf v1, PyInstaller). |
+| `proto_recover.scanNames` | Search .proto file names | true | Find descriptors outside a `protodesc_cold` section from their `.proto` file names. |
+| `proto_recover.labelTables` | Label generated tables | true | Find and label the C++ descriptor tables, default instances and vtables, and the Go goTypes tables. |
+| `proto_recover.shortTypeNames` | Short type names | true | Write type names as short as scoping allows; off writes every type as `.package.Type`. |
+| `proto_recover.exportWellKnown` | Write google/protobuf files | false | Also write protoc's own `google/protobuf/*.proto` files when they were recovered. |
+| `proto_recover.writeExtras` | Write descriptor set and JSON | true | Write `descriptor_set.binpb` and `proto-recover.json` next to the `.proto` files. |
+| `proto_recover.showReport` | Show report | true | Show a Markdown report after a command. |
 
 ### Scripting
 
-Labeling stores a summary in the view metadata under `proto_recover`:
+Labeling stores a summary in the view metadata under `proto_recover.state` (`format` is
+`proto-recover-state` and `version` is `1`; treat anything else as absent). A summary that
+an earlier build stored under `proto_recover`, without `format` and `version`, is moved to
+`proto_recover.state` the next time the view is labeled, so nothing stored is lost:
 
 ```python
-info = bv.query_metadata("proto_recover")
+info = bv.query_metadata("proto_recover.state")
 info["files"], info["descriptors"][0]["name"], info["descriptors"][0]["address"]
 ```
 
@@ -164,23 +168,38 @@ for item in export_plan(recovery):
 
 ## Prior art
 
-Recovering `.proto` definitions from descriptors embedded in binaries is an
-established technique, and this plugin brings it to Binary Ninja:
+Recovering `.proto` definitions from the descriptors that programs embed is a technique
+that others worked out and shared long before this plugin existed, and they deserve the
+credit for it. This plugin is only a modest, partial and independent helper that brings
+part of their approach to Binary Ninja users; the tools below do a great deal that it does
+not. Many thanks to their authors:
 
-- [protodump](https://github.com/arkadiyt/protodump) by Arkadiy Tetelman dumps
-  every file descriptor of a binary as `.proto` files, and his article
+- [Protod](https://github.com/sysdream/Protod) by Damien Cauquil (Sysdream; MIT license)
+  extracts the protobuf metadata compiled into a binary and rebuilds `.proto` files that
+  protoc can compile.
+- [protobuf-finder](https://github.com/Accenture/protobuf-finder) by Accenture, an IDA Pro
+  plugin based on Protod, reconstructs `.proto` files from a binary (its repository states
+  no license of its own).
+- [protodump](https://github.com/arkadiyt/protodump) by Arkadiy Tetelman dumps every file
+  descriptor of a binary as `.proto` files (its repository states no license). His
+  article
   [Reverse Engineering Protobuf Definitions From Compiled Binaries](https://arkadiyt.com/2024/03/03/reverse-engineering-protobuf-definitiions-from-compiled-binaries/)
-  describes the search from `.proto` file names that this plugin also uses.
-- [pbtk](https://github.com/marin-m/pbtk) is a toolset for reverse engineering
-  and fuzzing protobuf-based applications, with extractors for several kinds
-  of programs.
-- [protobuf-finder](https://github.com/Accenture/protobuf-finder) is an IDA
-  Pro plugin that reconstructs `.proto` files from binaries.
+  explains the search that starts from `.proto` file names and backs up to the start of
+  each descriptor, which this plugin follows.
+- [pbtk](https://github.com/marin-m/pbtk) by marin-m (GNU GPL v3) is a toolkit for reverse
+  engineering and fuzzing protobuf-based applications, with extractors for many kinds of
+  programs.
+- [Protocol Buffers](https://github.com/protocolbuffers/protobuf) by Google (BSD 3-Clause
+  license) and its Go implementations
+  [protobuf-go](https://github.com/protocolbuffers/protobuf-go) and
+  [golang/protobuf](https://github.com/golang/protobuf) (both BSD 3-Clause, The Go Authors)
+  define the descriptors, the wire format and the generated code that this plugin reads.
 
 No code from these projects is used; this implementation follows the public
-`descriptor.proto` and the protobuf wire format documentation, and the
-generated-code layouts were checked against code that protoc and
-protoc-gen-go produce.
+`descriptor.proto` and protobuf wire format documentation, and the generated-code layouts
+it recognizes were checked against what protoc and protoc-gen-go produce for the test
+`.proto` files. This plugin is not affiliated with or endorsed by any of these projects,
+their authors, Sysdream, Accenture or Google.
 
 ## Development
 
@@ -193,24 +212,41 @@ python -m pip install pytest
 python -m pytest tests/
 ```
 
-The bundled fixtures (`tests/data`, see `tests/data/PROVENANCE.md`) were built
-with protoc 36.2, protobuf 36.2 and 3.21 (C++), protoc-gen-go 1.36.12,
-golang/protobuf 1.3.5 and CPython, and the expected `.proto` output was
-checked by compiling it back with protoc. Three opt-in test modules are
-skipped by default: `PROTO_RECOVER_PROTOC=<protoc>` compiles the recovered
-files of every fixture and compares the descriptors protoc builds,
-`PROTO_RECOVER_SAMPLES=<dir>` analyzes every binary below a directory, and
-`PROTO_RECOVER_REAL_BINARIES=1` adds programs commonly installed on developer
-machines (Docker Desktop's tools). The API conformance test compares the stub
-with a local Binary Ninja installation's Python sources when one is found.
+The test data (`tests/data`, see `tests/data/PROVENANCE.md`) holds only the test
+`.proto` files written for this repository and what public tools produced from them: the
+descriptors as protoc 36.2 (C++ and descriptor sets) and protoc-gen-go 1.36.12 serialize
+them, a clang object file, two CPython modules and the expected `.proto` output, which was
+checked by compiling it back with protoc. The C++, MinGW and Go binaries the tests analyze
+are synthetic: `tests/synthbin.py` builds them in memory around those descriptors, laid out
+the way the protobuf code generators and their toolchains lay out the data the analysis
+reads. Tests that need something outside the repository are skipped unless an environment
+variable turns them on:
+
+| Variable | Effect |
+|---|---|
+| `PROTO_RECOVER_PROTOC` | Path of a `protoc` executable: compiles the recovered files of every fixture and compares the descriptors protoc builds. |
+| `PROTO_RECOVER_PROTOC_INCLUDE` | protoc's include directory for that test (default: `include` next to the directory that holds `protoc`). |
+| `PROTO_RECOVER_SAMPLES` | A directory: analyzes every binary below it. |
+| `PROTO_RECOVER_REAL_BINARIES` | `1`: also analyzes programs commonly installed on developer machines (Docker Desktop's tools). |
+| `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stub with its sources (the usual install locations are tried without it). |
 
 ## License
 
-MIT License; see `LICENSE`.
+Third-party material and credits, with thanks:
 
-The descriptor schema tables in `proto_recover/core/schema.py` follow the
-message, field and enum names and numbers of `google/protobuf/descriptor.proto`
-and the feature files that ship with protoc (Copyright 2008 Google LLC,
-BSD 3-Clause license). The test fixtures contain descriptors and generated
-code from protobuf, protobuf-go and Go; their notices are in
-`tests/data/PROVENANCE.md`.
+- The descriptor schema tables in `proto_recover/core/schema.py` repeat the message, field
+  and enum names and numbers of `google/protobuf/descriptor.proto` and of the feature files
+  that ship with protoc (Protocol Buffers, Copyright 2008 Google LLC, BSD 3-Clause
+  license), which any reader of descriptors needs; no other code or text of Protocol
+  Buffers is included.
+- `.github/workflows/release.yml` is the release workflow of
+  [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license), copied
+  unmodified as its header invites; its notice is in `.github/PROVENANCE.md`.
+- The stand-in in `tests/fake_binaryninja/` was written for these tests and contains no code
+  of Binary Ninja, but it repeats names, signatures and enumeration values of the Binary
+  Ninja Python API ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api),
+  MIT license, Copyright (c) 2015-2026 Vector 35 Inc); its notice is in
+  `tests/fake_binaryninja/PROVENANCE.md`.
+- The test data contains no third-party code or data (`tests/data/PROVENANCE.md`).
+
+MIT, see [LICENSE](LICENSE).

@@ -17,6 +17,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from . import cpp
 from .binfmt import load_binary
 from .cpp import MAX_POINTERS, InstanceLabel, TableMatch, filename_identifier, find_tables, instance_labels, \
     protodef_symbol, table_symbol
@@ -26,7 +27,7 @@ from .errors import AnalysisCancelled
 from .golang import GoTypesMatch, go_import_path, go_types_layout, go_types_var, legacy_var, match_go_types, \
     raw_desc_var
 from .hints import Hint, runtime_hints
-from .image import MemoryImage, SectionHint, SymbolHint
+from .image import MemoryImage, SectionHint, SymbolHint, find
 from .locate import METHOD_GZIP, METHOD_LABELS, METHOD_MARSHAL, METHOD_SECTION, METHOD_ZLIB, Found, \
     LocateOptions, locate, symbol_kind, unique_files
 from .message import Message
@@ -146,7 +147,7 @@ class Recovery:
 def _is_go(image: MemoryImage, sections: Sequence[SectionHint]) -> bool:
     if any("gopclntab" in s.name or s.name.endswith("go.buildinfo") for s in sections):
         return True
-    return any(_GO_BUILDINFO in region.data for region in image.regions)
+    return any(find(region.data, _GO_BUILDINFO) >= 0 for region in image.regions)
 
 
 def _flavor(found: Found, copies: Sequence[Found], tables: Sequence[CppTable], go: bool) -> str:
@@ -199,6 +200,7 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
             progress(f"Indexing pointers to {len(addresses)} descriptors")
         pointers = image.pointer_index(addresses, limit=MAX_POINTERS)
     go_cache: Dict = {}
+    label_cache: Dict = {}
     files: List[RecoveredFile] = []
     for index, (found, copies) in enumerate(groups):
         if should_cancel is not None and should_cancel():
@@ -206,8 +208,9 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
         if progress is not None and index % 16 == 0:
             progress(f"Relating descriptors to code ({index}/{len(groups)})")
         files.append(relate(image, found, copies, registry, go=go, options=options, data_refs=data_refs,
-                            conflict=names[found.name] > 1, pointers=pointers, go_cache=go_cache))
-    warnings = list(located.warnings) + registry.conflicts
+                            conflict=names[found.name] > 1, pointers=pointers, go_cache=go_cache,
+                            label_cache=label_cache, should_cancel=should_cancel))
+    warnings = list(located.warnings) + _label_warnings(label_cache) + registry.conflicts
     hints: List[Hint] = []
     if not files:
         hints = runtime_hints(image)
@@ -218,33 +221,71 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
     return Recovery(tuple(files), registry, tuple(hints), tuple(warnings), stats, go)
 
 
+def _check_cancel(should_cancel: Cancel) -> None:
+    if should_cancel is not None and should_cancel():
+        raise AnalysisCancelled("analysis cancelled")
+
+
+def _instances(image: MemoryImage, found: Found, table: TableMatch, label_cache: Dict) -> Tuple[InstanceLabel, ...]:
+    """The default instances ``table`` lists, named once per (file, array, count) across one analysis.
+
+    Crafted tables can share one array of up to a million instances; past
+    :data:`~.cpp.MAX_INSTANCE_LABELS` names in all, tables get none.
+    """
+    key = (id(found.file), table.instances, table.num_messages)
+    cached = label_cache.get(key)
+    if cached is not None:
+        return cached
+    if label_cache.get("used", 0) + table.num_messages > cpp.MAX_INSTANCE_LABELS:
+        labels: Tuple[InstanceLabel, ...] = ()
+        label_cache["capped"] = True
+    else:
+        labels = tuple(instance_labels(image, found.file, table))
+        label_cache["used"] = label_cache.get("used", 0) + len(labels)
+    label_cache[key] = labels
+    return labels
+
+
+def _label_warnings(label_cache: Mapping) -> List[str]:
+    if not label_cache.get("capped"):
+        return []
+    return [f"stopped naming default instances after {label_cache.get('used', 0)} labels"]
+
+
 def relate(image: MemoryImage, found: Found, copies: Sequence[Found], registry: Registry, *, go: bool,
            options: RecoverOptions = RecoverOptions(), data_refs: DataRefs = None,
            conflict: bool = False, pointers: Optional[Mapping[int, Sequence[int]]] = None,
-           go_cache: Optional[Dict] = None) -> RecoveredFile:
+           go_cache: Optional[Dict] = None, label_cache: Optional[Dict] = None,
+           should_cancel: Cancel = None) -> RecoveredFile:
     """Classify one descriptor and find the C++ or Go tables generated next to it.
 
-    ``pointers`` (:meth:`MemoryImage.pointer_index` of the copies' addresses)
-    and ``go_cache`` (shared by the calls for one image) save searching the
-    image again for every descriptor of a large binary.
+    ``pointers`` (:meth:`MemoryImage.pointer_index` of the copies' addresses),
+    ``go_cache`` and ``label_cache`` (each shared by the calls for one
+    image) save searching the image again for every descriptor of a large
+    binary.  ``should_cancel`` is asked per copy, per table and during the
+    goTypes search.
     """
+    if label_cache is None:
+        label_cache = {}
     tables: List[CppTable] = []
     if options.tables:
         for copy in copies:
+            _check_cancel(should_cancel)
             if copy.compressed:
                 continue
             refs = list(data_refs(copy.address)) if data_refs is not None else []
             known = pointers.get(copy.address, ()) if pointers is not None else None
             for table in find_tables(image, copy.address, copy.size, copy.name, refs, pointers=known):
-                tables.append(CppTable(table, table_symbol(copy.name), tuple(instance_labels(image, found.file, table))))
+                _check_cancel(should_cancel)
+                tables.append(CppTable(table, table_symbol(copy.name), _instances(image, found, table, label_cache)))
     flavor = _flavor(found, copies, tables, go)
     go_types = None
     if options.tables and flavor == FLAVOR_GO:
-        go_types = match_go_types(image, go_types_layout(found.file), go_cache)
+        go_types = match_go_types(image, go_types_layout(found.file), go_cache, should_cancel=should_cancel)
     return RecoveredFile(
         found=found, copies=tuple(copies), flavor=flavor, label=blob_label(found.file, flavor),
-        counts=file_counts(found.file), missing=tuple(registry.missing_dependencies(found.name)),
-        aliases=tuple(registry.aliased_dependencies(found.name)),
+        counts=file_counts(found.file), missing=tuple(registry.missing_dependencies(found.name, found.file)),
+        aliases=tuple(registry.aliased_dependencies(found.name, found.file)),
         cpp_tables=tuple(tables), go_types=go_types,
         go_types_label=_go_types_label(found.file) if go_types is not None else "", conflict=conflict)
 
@@ -254,8 +295,11 @@ def recover_one(image: MemoryImage, found: Found, sections: Sequence[SectionHint
                 data_refs: DataRefs = None) -> Recovery:
     """A :class:`Recovery` of the single blob ``found`` (``others`` help resolve names and custom options)."""
     registry = Registry([found.file] + [f for f in others if f.get("name") != found.name])
-    item = relate(image, found, [found], registry, go=_is_go(image, sections), options=options, data_refs=data_refs)
-    return Recovery((item,), registry, (), tuple(registry.conflicts), {"files": 1}, item.flavor == FLAVOR_GO)
+    label_cache: Dict = {}
+    item = relate(image, found, [found], registry, go=_is_go(image, sections), options=options, data_refs=data_refs,
+                  label_cache=label_cache)
+    return Recovery((item,), registry, (), tuple(_label_warnings(label_cache) + registry.conflicts), {"files": 1},
+                    item.flavor == FLAVOR_GO)
 
 
 def _go_types_label(file: Message) -> str:
@@ -309,24 +353,33 @@ class ExportFile:
 
 
 def export_plan(recovery: Recovery, *, short_names: bool = True, include_well_known: bool = False,
-                source: str = "") -> List[ExportFile]:
+                source: str = "", reserved: Iterable[str] = (), should_cancel: Cancel = None) -> List[ExportFile]:
     """The ``.proto`` files to write for ``recovery`` (protoc's own files only with ``include_well_known``).
 
     A file that others import by a longer path than the name it was
     registered under is written at that path, so the imports resolve, unless
-    some file imports it by its own name.
+    some file imports it by its own name.  Every path is distinct (ignoring
+    case) from the others and from the ``reserved`` paths the caller writes
+    itself.  ``should_cancel`` is asked before each file.
     """
     plan: List[ExportFile] = []
-    used: Set[str] = set()
+    used: Set[str] = {name.lower() for name in reserved}
     paths = _import_paths(recovery)
     for index, item in enumerate(recovery.files):
+        _check_cancel(should_cancel)
         if item.protoc_provided and not include_well_known:
             continue
         path = safe_relative_path(paths.get(item.name, item.name))
         if path is None:
             path = f"_renamed/file_{index}.proto"
         if path.lower() in used:
-            path = f"_conflicts/{item.found.address:x}/{path}"
+            base = f"_conflicts/{item.found.address:x}"
+            candidate = f"{base}/{path}"
+            number = 1
+            while candidate.lower() in used:  # several conflicting copies in one stream share the address
+                candidate = f"{base}_{number}/{path}"
+                number += 1
+            path = candidate
         used.add(path.lower())
         where = f"{item.found.address:#x}" + (f" (inside the stream there, at offset {item.found.inner_offset})"
                                               if item.found.compressed else "")

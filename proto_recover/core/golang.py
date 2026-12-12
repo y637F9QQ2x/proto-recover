@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .descriptor import is_map_entry
-from .image import MemoryImage, Region
+from .errors import cancel_poll
+from .image import MemoryImage, Region, find
 from .message import Message
 
 __all__ = [
@@ -155,7 +156,8 @@ def _kind(image: MemoryImage, rtype: int) -> Optional[int]:
 
 #: What an element's check depends on: nothing (map entry), a named int32 (enum) or a pointer (message).
 _NIL, _ENUM, _POINTER = 0, 1, 2
-_Fits = Dict[Tuple[int, int], Tuple[List[Tuple[int, int]], bool]]
+#: The single slice that fits a shape, ``(header, array, Go kinds as expected)``, or ``None`` (none or several).
+_Fits = Optional[Tuple[int, int, bool]]
 
 
 def _shape(layout: Sequence[GoTypeEntry]) -> Tuple[int, ...]:
@@ -190,29 +192,56 @@ def _check(image: MemoryImage, array: int, shape: Sequence[int]) -> Optional[Tup
     return pairs, kinds
 
 
-def _fits(image: MemoryImage, shape: Tuple[int, ...]) -> _Fits:
-    """Every ``(header, array)`` of a slice ``(pointer, n, n)`` in writable memory whose array fits ``shape``."""
+def _fits(image: MemoryImage, shape: Tuple[int, ...], tick: Optional[Callable[[], None]] = None) -> _Fits:
+    """The one ``(header, array, kinds)`` of a slice ``(pointer, n, n)`` in writable memory whose array fits ``shape``.
+
+    Every header is a candidate of its own, but the array check runs once
+    per distinct array (crafted data can point thousands of headers at one
+    array) and no per-element data is kept.  Candidates whose type
+    descriptors have the expected Go kinds (verified) win over the others;
+    ``None`` when no candidate fits or the answer is ambiguous (the search
+    stops at a second verified candidate, which settles that).
+    """
     p = image.ptrsize
     needle = image.pack_pointer(len(shape)) * 2
-    fits: _Fits = {}
+    verdicts: Dict[int, Optional[bool]] = {}  # array -> None (does not fit) or its kinds flag
+    verified: Optional[Tuple[int, int]] = None
+    verified_count = 0
+    unverified: Optional[Tuple[int, int]] = None
+    unverified_count = 0
     for region in image.regions:
         if not region.writable:
             continue
-        pos = region.data.find(needle, p)
+        pos = find(region.data, needle, p, tick=tick)
         while pos >= 0:
             header = region.start + pos - p
             if header % p == 0:
                 array = image.read_pointer(header)
                 if array and image.contains(array):
-                    checked = _check(image, array, shape)
-                    if checked is not None:
-                        fits[(header, array)] = checked
-            pos = region.data.find(needle, pos + 1)
-    return fits
+                    if array not in verdicts:
+                        checked = _check(image, array, shape)
+                        verdicts[array] = None if checked is None else checked[1]
+                    kinds = verdicts[array]
+                    if kinds is True:
+                        verified_count += 1
+                        if verified_count > 1:
+                            return None  # two verified slices: ambiguous whatever else fits
+                        verified = (header, array)
+                    elif kinds is False:
+                        unverified_count += 1
+                        if unverified is None:
+                            unverified = (header, array)
+            pos = find(region.data, needle, pos + 1, tick=tick)
+    if verified is not None:
+        return verified[0], verified[1], True
+    if unverified_count == 1 and unverified is not None:
+        return unverified[0], unverified[1], False
+    return None
 
 
 def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
-                   cache: Optional[Dict[Tuple[int, ...], _Fits]] = None) -> Optional[GoTypesMatch]:
+                   cache: Optional[Dict[Tuple[int, ...], _Fits]] = None, *,
+                   should_cancel: Optional[Callable[[], bool]] = None) -> Optional[GoTypesMatch]:
     """Find the goTypes slice for ``layout`` through its ``(pointer, len, cap)`` header.
 
     Every candidate header must point at a backing array whose elements fit
@@ -222,6 +251,8 @@ def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
     ``cache`` (an empty dict to start with, then passed to every call on the
     same image) keeps what fits each table shape: the many files of a large
     program that have tables of the same shape are then checked once.
+    ``should_cancel`` is asked between the windows of the search and stops
+    it with :class:`~.errors.AnalysisCancelled`.
     """
     if not layout or not any(e.kind != MAP_ENTRY for e in layout):
         return None
@@ -229,14 +260,14 @@ def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
     if cache is None:
         cache = {}
     if shape not in cache:
-        cache[shape] = _fits(image, shape)
-    candidates = cache[shape]
-    if not candidates:
+        cache[shape] = _fits(image, shape, cancel_poll(should_cancel))
+    winner = cache[shape]
+    if winner is None:
         return None
-    verified = {key: value for key, value in candidates.items() if value[1]}
-    pool = verified or candidates
-    if len(pool) != 1:
+    header, array, kinds = winner
+    checked = _check(image, array, shape)
+    if checked is None:  # the image does not change, so this does not happen
         return None
-    (header, array), (pairs, kinds) = next(iter(pool.items()))
+    pairs, _kinds = checked
     entries = tuple((entry, rtype, value) for entry, (rtype, value) in zip(layout, pairs))
     return GoTypesMatch(header, array, entries, kinds)

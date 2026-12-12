@@ -74,7 +74,8 @@ def test_metadata_values(manifest):
     assert manifest["type"] == ["helper"] and set(manifest["type"]) <= VALID_TYPES
     assert manifest["platforms"] == ["Darwin", "Linux", "Windows"]
     assert set(manifest["installinstructions"]) == set(manifest["platforms"])
-    assert all(isinstance(v, str) and v for v in manifest["installinstructions"].values())
+    assert all(v == "Install via the Extension Manager (Plugins > Manage Extensions)."
+               for v in manifest["installinstructions"].values())
     assert manifest["dependencies"] == {}
     long = manifest["longdescription"]
     assert "## Features" in long and "## Usage" in long and "Plugins > Protobuf Descriptor Recovery" in long
@@ -93,7 +94,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.0"
+    assert VERSION_RE.match(version) and version == "1.0.1"
     from proto_recover import __version__
 
     assert __version__ == version
@@ -105,17 +106,53 @@ def test_license(manifest):
     assert manifest["license"] == {"name": "MIT", "text": MIT_TEXT}
 
 
+def test_manifest_formatting(manifest):
+    """UTF-8 without BOM, 2-space indent, non-ASCII kept, one trailing newline: exactly what the writer produces."""
+    expected = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    assert (ROOT / "plugin.json").read_bytes() == expected
+
+
+def test_longdescription_lists_every_edition_label(manifest):
+    from proto_recover.core.descriptor import _EDITION_LABELS
+
+    labels = sorted(label for label in _EDITION_LABELS.values() if label != "UNSTABLE")
+    match = re.search(r"editions \(([^)]*)\)", manifest["longdescription"])
+    assert match and [label.strip() for label in match.group(1).split(",")] == labels
+
+
 def test_repository_files_exist():
     for name in ("README.md", "LICENSE", "plugin.json", "__init__.py", ".gitignore", ".gitattributes",
                  "pyproject.toml", ".github/workflows/ci.yml", ".github/workflows/release.yml"):
         assert (ROOT / name).is_file(), name
-    assert (ROOT / ".gitattributes").read_text(encoding="utf-8").split("\n")[0] == "* text=auto eol=lf"
+    assert (ROOT / ".gitattributes").read_text(encoding="utf-8").split() == ["*", "text=auto", "eol=lf"]
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
     assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= set(gitignore)
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert 'testpaths = ["tests"]' in pyproject and 'addopts = "--import-mode=importlib -q"' in pyproject
+    for line in ("fail_under = 90", "branch = true", 'include = ["proto_recover/core/*"]'):
+        assert line in pyproject, line
     assert (ROOT / "proto_recover" / "__init__.py").is_file()
     assert (ROOT / "proto_recover" / "core" / "__init__.py").is_file()
+
+
+def test_readme_documents_commands_settings_and_test_variables():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    from proto_recover import plugin
+
+    for _method, name, *_rest in plugin.COMMANDS:
+        assert f"Plugins > {plugin.MENU} > {name}" in readme, name
+    for key, properties in plugin.SETTINGS:
+        assert f"`proto_recover.{key}`" in readme and properties["title"] in readme, key
+    variables = set()
+    for path in sorted((ROOT / "tests").glob("*.py")):
+        variables |= set(re.findall(r"""os\.environ(?:\.get\(|\[)\s*["']([A-Z][A-Z0-9_]*)["']""",
+                                    path.read_text(encoding="utf-8")))
+    variables.discard("LOCALAPPDATA")  # where Binary Ninja is looked for, not a switch
+    assert {"PROTO_RECOVER_PROTOC", "PROTO_RECOVER_SAMPLES", "BN_PYTHON_API"} <= variables
+    for variable in sorted(variables):
+        assert f"`{variable}`" in readme, variable
+    prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    assert "not affiliated with or endorsed by" in prior_art and "No code from these projects is used" in prior_art
 
 
 def test_ci_runs_the_full_matrix_with_coverage():

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import gzip
 import io
+import zlib
 
 import pytest
 
+from proto_recover.core import recover as recover_module
 from proto_recover.core.descriptor import parse_descriptor_set
 from proto_recover.core.emit import EmitOptions, render_file
 from proto_recover.core.errors import AnalysisCancelled
@@ -12,8 +14,10 @@ from proto_recover.core.image import MemoryImage, Region
 from proto_recover.core.locate import decode_at
 from proto_recover.core.recover import (RecoverOptions, analyze_file, analyze_image, blob_label, descriptor_set,
                                         export_plan, recover_one, safe_relative_path)
+from proto_recover.core.wire import varint_field
 
-from protofixtures import BINARIES, FIXTURE_FILES, binary_bytes, blob_bytes, expected, file, golden, loaded
+from protofixtures import (BINARIES, FIXTURE_FILES, binary_bytes, blob_bytes, cpp_table_image, expected, field, file,
+                           golden, loaded, message)
 
 
 def analysis(key, **kwargs):
@@ -51,14 +55,14 @@ def test_recovered_files_render_like_the_goldens(key):
 
 def test_well_known_files_in_the_go_binary_render_without_warnings():
     recovery = analysis("go")
-    names = {f.name for f in recovery.files}
-    assert {"google/protobuf/descriptor.proto", "google/protobuf/cpp_features.proto"} <= names
+    assert "google/protobuf/empty.proto" in {f.name for f in recovery.files}
     for item in recovery.files:
         rendered = render_file(item.file, recovery.registry, EmitOptions())
         assert not rendered.warnings, item.name
-    descriptor = render_file(recovery.file("google/protobuf/descriptor.proto").file, recovery.registry).text
-    assert 'edition = "2023";' in descriptor or 'syntax = "proto2";' in descriptor
-    assert "message FileDescriptorProto {" in descriptor
+    well_known = recovery.file("google/protobuf/empty.proto")
+    assert well_known.protoc_provided and not recovery.file("fixtures/p3.proto").protoc_provided
+    text = render_file(well_known.file, recovery.registry).text
+    assert 'syntax = "proto3";' in text and "package google.protobuf;" in text and "message Empty {" in text
 
 
 def test_cpp_labels_point_where_the_symbols_are():
@@ -115,6 +119,25 @@ def test_progress_and_cancel():
     with pytest.raises(AnalysisCancelled):
         analyze_image(binary.image, binary.sections, should_cancel=cancel_late,
                       options=RecoverOptions(filenames=False, compressed=False))
+
+
+def test_cancelling_while_tables_are_related(monkeypatch):
+    img = cpp_table_image(file("t.proto", package="p", syntax="proto3", messages=[message("M")]), "t.proto", 1,
+                          tables=4)
+    relating = []
+    real = recover_module.find_tables
+
+    def find_tables(*args, **kwargs):
+        relating.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(recover_module, "find_tables", find_tables)
+    assert len(analyze_image(img).files[0].cpp_tables) == 4
+    relating.clear()
+    with pytest.raises(AnalysisCancelled):  # one descriptor: only the checks inside relate() can stop it
+        analyze_image(img, should_cancel=lambda: bool(relating))
+    with pytest.raises(AnalysisCancelled):
+        export_plan(analysis("cpp36"), should_cancel=lambda: True)
 
 
 def test_analyze_file_and_raw_bytes():
@@ -203,6 +226,37 @@ def test_export_plan_handles_conflicts_and_bad_names():
     assert "_renamed/file_0.proto" in paths and "x.proto" in paths
     assert any("recovered more than once" in w for w in recovery.warnings)
     assert len(next(f for f in recovery.files if f.name == "x.proto" and len(f.copies) == 2).copies) == 2
+
+
+def test_export_paths_stay_distinct():
+    copies = [file("a.proto", package=f"p{index}", syntax="proto3") for index in range(3)]
+    stream = zlib.compress(b"\x00".join(copies) + b"\x00", 9)
+    recovery = analyze_image(MemoryImage([Region(0x1000, b"\x00" * 4 + stream + b"\x00" * 4)]))
+    assert [f.name for f in recovery.files] == ["a.proto"] * 3
+    assert {f.found.address for f in recovery.files} == {0x1004}  # one stream: one address for all three
+    assert sorted(p.path for p in export_plan(recovery)) == ["_conflicts/1004/a.proto", "_conflicts/1004_1/a.proto",
+                                                             "a.proto"]
+    named = file("proto-recover.json", package="x", syntax="proto3")  # exact blobs need no .proto name
+    img = MemoryImage([Region(0x1000, named)])
+    single = recover_one(img, decode_at(img, 0x1000, length=len(named)))
+    assert [p.path for p in export_plan(single)] == ["proto-recover.json"]
+    [item] = export_plan(single, reserved=("descriptor_set.binpb", "Proto-Recover.JSON"))
+    assert item.path == "_conflicts/1000/proto-recover.json"
+
+
+def test_a_second_file_of_one_name_uses_its_own_imports():
+    opt = file("opt.proto", package="o", deps=["google/protobuf/descriptor.proto"],
+               extensions=[field("myopt", 50000, 5, extendee=".google.protobuf.FileOptions")])
+    first = file("a.proto", package="one", deps=["x.proto"], syntax="proto2")
+    second = file("a.proto", package="two", deps=["opt.proto", "y.proto"], options=varint_field(50000, 7),
+                  syntax="proto2")
+    recovery = analyze_image(MemoryImage([Region(0x1000, b"\x00" + first + b"\x00" + second + b"\x00" + opt
+                                                 + b"\x00")]))
+    one, two = sorted((f for f in recovery.files if f.name == "a.proto"), key=lambda f: f.found.address)
+    assert one.package == "one" and two.package == "two" and one.conflict and two.conflict
+    assert one.missing == ("x.proto",) and two.missing == ("y.proto",)
+    assert "option (o.myopt) = 7;" in render_file(two.file, recovery.registry).text
+    assert "myopt" not in render_file(one.file, recovery.registry).text
 
 
 def test_descriptor_set_orders_dependencies_first():

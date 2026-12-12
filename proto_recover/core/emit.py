@@ -101,6 +101,32 @@ def _grouped(unknown: Sequence[UnknownField]) -> List[Tuple[int, List[UnknownFie
     return list(groups.items())
 
 
+def _aggregate_printable(text: str) -> bool:
+    """Whether an uninterpreted aggregate value can stand between ``{ }`` without changing what protoc parses.
+
+    No control characters anywhere; outside its ``'`` and ``"`` literals
+    (backslash escapes included) no ``/`` (a comment), ``{`` or ``}``; and
+    no literal left open.
+    """
+    quote_char = ""
+    escaped = False
+    for char in text:
+        if ord(char) < 0x20 or ord(char) == 0x7F:
+            return False
+        if quote_char:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote_char:
+                quote_char = ""
+        elif char in "'\"":
+            quote_char = char
+        elif char in "/{}":
+            return False
+    return not quote_char
+
+
 def _preview(item: UnknownField) -> str:
     if isinstance(item.value, int):
         return str(item.value)
@@ -117,7 +143,7 @@ class _Printer:
         self.syntax = file_syntax(file)
         self.editions = self.syntax == "editions"
         self.package = str(file.get("package", ""))
-        self.visible = registry.visible_files(self.name)
+        self.visible = registry.visible_files(self.name, file)  # this file's imports, also for a second copy
         self.lines: List[str] = []
         self.warnings: List[str] = []
 
@@ -419,6 +445,7 @@ class _Printer:
             if not parts or not all(parts):
                 problems.append("an uninterpreted option has an invalid name")
                 continue
+            aggregate = str(item.get("aggregate_value", ""))
             if item.has("identifier_value") and is_identifier(item.get("identifier_value")):
                 value = str(item.get("identifier_value"))
             elif item.has("positive_int_value"):
@@ -429,9 +456,9 @@ class _Printer:
                 value = format_double(item.get("double_value"))
             elif item.has("string_value"):
                 value = quote(item.get("string_value"))
-            elif item.has("aggregate_value") and "\n" not in str(item.get("aggregate_value")) and \
-                    "}" not in str(item.get("aggregate_value")):
-                value = "{ " + str(item.get("aggregate_value")) + " }"
+            elif item.has("aggregate_value") and "\n" not in aggregate and "}" not in aggregate and \
+                    _aggregate_printable(aggregate):
+                value = "{ " + aggregate + " }"
             else:
                 problems.append(f"uninterpreted option {'.'.join(parts)} has no printable value")
                 continue
@@ -567,6 +594,7 @@ class _Printer:
              nested: Mapping[str, Message]) -> Dict[int, Tuple[str, str, Optional[Message]]]:
         """``id(field) -> (kind, body full name, body)``: ``map`` and ``group`` fields print a nested message inline."""
         plan: Dict[int, Tuple[str, str, Optional[Message]]] = {}
+        claimed = set()  # group bodies already printed by a field: each body is printed once
         for field in fields:
             ftype = field.get("type")
             type_name = str(field.get("type_name", ""))
@@ -578,9 +606,10 @@ class _Printer:
             if ftype == T_MESSAGE and field.get("label") == L_REPEATED and is_map_entry(body) and \
                     self.map_types(body) is not None:
                 plan[id(field)] = ("map", target, body)
-            elif ftype == T_GROUP and not self.editions and \
+            elif ftype == T_GROUP and not self.editions and target not in claimed and \
                     str(body.get("name", "")).lower() == str(field.get("name", "")) and not is_map_entry(body):
                 plan[id(field)] = ("group", target, body)
+                claimed.add(target)
         return plan
 
     @staticmethod

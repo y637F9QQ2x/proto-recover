@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import ast
+import gzip
+import hashlib
 import io
+import json
 import os
 import sys
 import tokenize
 import unicodedata
+import zlib
 
 import pytest
 
@@ -59,8 +63,7 @@ def test_the_required_layout_exists():
             "tests/test_plugin.py", "tests/test_manifest.py", "tests/test_registration.py",
             "tests/test_core_fuzz.py"} <= tests
     for module in CORE_MODULES:
-        if module != "errors":
-            assert f"tests/test_core_{module}.py" in tests, module
+        assert f"tests/test_core_{module}.py" in tests, module
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -110,25 +113,53 @@ def test_entry_point_has_the_required_shape():
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "xmlrpc",
                      "requests", "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio"}
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execve", "execl", "startfile", "fork", "remove",
-                "unlink"}
+DANGEROUS_OS = {"system", "popen", "startfile", "remove", "unlink"}
+#: Whole families: os.spawnl/spawnv/spawnle/..., os.execv/execvp/execle/..., os.posix_spawn(p), os.fork/forkpty.
+DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn", "fork")
+
+
+def _dangerous_os(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
+
+
+def _forbidden(tree: ast.AST) -> list:
+    """What in ``tree`` runs dynamic code, starts processes, deletes files or opens the network."""
+    problems = []
+    for level, module, names in _imports(tree):
+        if not level and module.split(".")[0] in DANGEROUS_MODULES:
+            problems.append(f"imports {module}")
+        if not level and module == "os":
+            problems += [f"imports os.{name}" for name in names if _dangerous_os(name)]
+        if not level and module == "builtins":
+            problems += [f"imports builtins.{name}" for name in names if name in DANGEROUS_CALLS]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in DANGEROUS_CALLS:
+                problems.append(f"{node.lineno} calls {func.id}")
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if func.value.id == "os" and _dangerous_os(func.attr):
+                    problems.append(f"{node.lineno} calls os.{func.attr}")
+                if func.value.id == "builtins" and func.attr in DANGEROUS_CALLS:
+                    problems.append(f"{node.lineno} calls builtins.{func.attr}")
+                if func.value.id == "importlib" and func.attr == "import_module":
+                    problems.append(f"{node.lineno} calls importlib.import_module")
+    return problems
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_network_or_telemetry(path):
-    tree = _tree(path)
-    for level, module, _ in _imports(tree):
-        assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name):
-                assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "os":
-                    assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
-                if func.value.id == "importlib":
-                    assert func.attr != "import_module", f"{_rel(path)}:{node.lineno}"
+    assert _forbidden(_tree(path)) == [], _rel(path)
+
+
+def test_the_forbidden_call_check_catches_indirect_forms():
+    snippet = ("from os import execvp, path\nfrom builtins import eval as run\nimport builtins, os\n"
+               "builtins.eval(x)\nos.posix_spawnp(a, b, c, d)\nos.forkpty()\nos.spawnvpe(1, a, b, c)\n"
+               "os.path.join(a)\n")
+    problems = _forbidden(ast.parse(snippet))
+    assert problems == ["imports os.execvp", "imports builtins.eval", "4 calls builtins.eval",
+                        "5 calls os.posix_spawnp", "6 calls os.forkpty", "7 calls os.spawnvpe"]
+    assert _forbidden(ast.parse("import os\nos.path.exists(p)\nos.getcwd()\n")) == []
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -261,6 +292,68 @@ def test_text_files_are_utf8_lf_without_bom():
                 raw.decode("utf-8")
 
 
+DATA_DIR = os.path.join(ROOT, "tests", "data")
+#: Signs of a machine's paths (home directories, user profiles, this workspace) that no shipped file may contain;
+#: spelled in pieces so that this file does not match itself.
+MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b"/ro", b"ot/"), (b":\\Us", b"ers"),
+                                         (b":/Us", b"ers"), (b"AppD", b"ata"), (b":/To", b"ols"),
+                                         (b":\\To", b"ols")))
+
+
+def _data_files() -> list:
+    found = []
+    for directory, subdirectories, files in os.walk(DATA_DIR):
+        subdirectories[:] = sorted(subdirectories)
+        found.extend(os.path.join(directory, name) for name in sorted(files))
+    return found
+
+
+def _contents(path: str) -> bytes:
+    """A test data file's bytes, unpacked when it is stored gzip- or zlib-compressed."""
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if path.endswith(".gz"):
+        raw = gzip.decompress(raw)
+        if path.endswith(".zlib.gz"):
+            raw = zlib.decompress(raw)
+    return raw
+
+
+def test_bundled_test_data_is_small_documented_and_free_of_machine_paths():
+    with open(os.path.join(DATA_DIR, "PROVENANCE.md"), encoding="utf-8") as handle:
+        provenance = handle.read()
+    for path in _data_files():
+        assert os.path.getsize(path) <= 64 * 1024, _rel(path)
+        raw = _contents(path)
+        for needle in MACHINE_PATHS:
+            assert needle not in raw, (_rel(path), needle)
+    for name in sorted(os.listdir(DATA_DIR)):
+        if name != "PROVENANCE.md":
+            assert f"`{name}`" in provenance or f"`{name}/`" in provenance, f"PROVENANCE.md does not describe {name}"
+
+
+def test_stored_fixture_binaries_match_their_records():
+    with open(os.path.join(DATA_DIR, "fixtures.json"), encoding="utf-8") as handle:
+        records = json.load(handle)
+    stored = sorted(name[:-3] for name in os.listdir(DATA_DIR) if name.endswith(".gz"))
+    assert sorted(records) == stored
+    for name, record in records.items():
+        with open(os.path.join(DATA_DIR, name + ".gz"), "rb") as handle:
+            raw = gzip.decompress(handle.read())
+        assert (hashlib.sha256(raw).hexdigest(), len(raw)) == (record["sha256"], record["size"]), name
+
+
+def test_shipped_files_name_no_machine_paths():
+    shipped = PACKAGE_FILES + TEST_FILES + [os.path.join(ROOT, name) for name in (
+        "README.md", "plugin.json", "pyproject.toml", "LICENSE", ".gitignore", ".gitattributes",
+        os.path.join(".github", "workflows", "ci.yml"), os.path.join(".github", "workflows", "release.yml"))]
+    for path in shipped:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+        for needle in MACHINE_PATHS:
+            assert needle not in raw, (_rel(path), needle)
+
+
 ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with claude", "anthro" + "pic", "claude" + ".ai")
 """Spelled in pieces so that this file does not match itself."""
 
@@ -281,15 +374,39 @@ def test_no_author_byline_in_the_readme():
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
         readme = handle.read()
     assert "Kazuma Matsumoto" not in readme and "Matsumoto" not in readme
-    assert "MIT License" in readme and "`LICENSE`" in readme
+    assert "MIT, see [LICENSE](LICENSE)." in readme
 
 
 def test_the_readme_credits_the_prior_art():
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
         readme = handle.read()
-    for project in ("github.com/arkadiyt/protodump", "github.com/marin-m/pbtk", "github.com/Accenture/protobuf-finder"):
-        assert project in readme, project
-    assert "No code from these projects is used" in readme and "descriptor.proto" in readme
+    prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    for project in ("github.com/arkadiyt/protodump", "github.com/marin-m/pbtk", "github.com/Accenture/protobuf-finder",
+                    "github.com/sysdream/Protod", "github.com/protocolbuffers/protobuf",
+                    "github.com/protocolbuffers/protobuf-go", "github.com/golang/protobuf"):
+        assert project in prior_art, project
+    for credit in ("Arkadiy Tetelman", "Damien Cauquil", "marin-m", "Accenture", "GNU GPL v3", "MIT license",
+                   "BSD 3-Clause"):
+        assert credit in prior_art, credit
+    assert "No code from these projects is used" in prior_art and "descriptor.proto" in prior_art
+    assert "not affiliated with or endorsed by" in prior_art
+
+
+THIRD_PARTY_NOTICES = {
+    ".github/PROVENANCE.md": "Copyright (c) <year> <copyright holders>",
+    "tests/fake_binaryninja/PROVENANCE.md": "Copyright (c) 2015-2026 Vector 35 Inc",
+}
+
+
+@pytest.mark.parametrize("path, copyright_line", sorted(THIRD_PARTY_NOTICES.items()))
+def test_third_party_notices_are_kept_and_named_in_the_readme(path, copyright_line):
+    with open(os.path.join(ROOT, *path.split("/")), encoding="utf-8") as handle:
+        notice = handle.read()
+    assert copyright_line in notice and "Permission is hereby granted, free of charge" in notice
+    assert "not affiliated with or endorsed by Vector 35" in notice
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        license_section = handle.read().split("\n## License\n", 1)[1]
+    assert f"`{path}`" in license_section and license_section.rstrip("\n").endswith("MIT, see [LICENSE](LICENSE).")
 
 
 def test_the_fake_api_is_the_one_under_test():

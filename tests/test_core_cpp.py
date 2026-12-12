@@ -40,7 +40,7 @@ def test_demangle(name, result):
 
 
 @pytest.mark.parametrize("key", ["cpp36", "cpp321", "mingw"])
-def test_tables_and_default_instances_of_real_builds(key):
+def test_tables_and_default_instances_of_the_fixture_builds(key):
     binary = loaded(key)
     labels = expected(key)["labels"]
     for found in locate(binary.image, binary.sections).found:

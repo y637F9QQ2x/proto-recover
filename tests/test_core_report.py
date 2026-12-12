@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 
 from proto_recover.core.image import MemoryImage, Region
-from proto_recover.core.recover import analyze_image
-from proto_recover.core.report import (blob_comment, export_json, markdown_report, md_escape, metadata_summary,
-                                       plaintext_report, strip_comment)
+from proto_recover.core.locate import decode_at
+from proto_recover.core.recover import analyze_image, recover_one
+from proto_recover.core.report import (MAX_SHOWN, blob_comment, export_json, markdown_report, md_escape,
+                                       metadata_summary, plain, plaintext_report, strip_comment)
 
 from protofixtures import blob_bytes, field, file, loaded, message
 
@@ -104,6 +105,7 @@ def test_json_export_and_metadata():
     assert legacy["stream_size"] > 0 and legacy["symbol"].endswith("fileDescriptor_e536998f61b2aaca")
     summary = metadata_summary(recovery)
     assert summary["files"] == 9 and summary["cpp_tables"] == 9 and summary["go_types"] == 0
+    assert summary["format"] == "proto-recover-state" and summary["version"] == 1
 
     def bn_safe(value):
         if isinstance(value, dict):
@@ -113,6 +115,26 @@ def test_json_export_and_metadata():
         return isinstance(value, (str, int)) and value is not None
 
     assert bn_safe(summary)
+
+
+def test_long_names_are_cut_in_reports_comments_and_metadata():
+    huge = "a" * (1 << 20)
+    raw = file("big.proto", package=huge, syntax="proto3", messages=[message("M")])
+    img = MemoryImage([Region(0x1000, raw)])
+    recovery = recover_one(img, decode_at(img, 0x1000, length=len(raw)))  # an exact blob: only a warning
+    [item] = recovery.files
+    assert item.package == huge  # the descriptor itself (and the exported .proto) keeps it
+    assert len(blob_comment(item)) < 1024
+    for text in (markdown_report(recovery, "t", "app"), plaintext_report(recovery, "t", "app")):
+        assert max(len(line) for line in text.split("\n")) < 1024
+    [entry] = metadata_summary(recovery)["descriptors"]
+    assert all(len(entry[key]) <= MAX_SHOWN + 3 for key in ("name", "package", "label"))
+    assert entry["package"].endswith("...")
+
+
+def test_plain_text_for_the_view():
+    assert plain("a\nb\x7f") == "a\\x0ab\\x7f" and plain("ok name") == "ok name"
+    assert len(plain("x" * 5000)) == 1024 + 3 and len(plain("\x01" * 5000, 10)) == 13
 
 
 def test_plaintext_lists_each_file():

@@ -13,8 +13,9 @@ from .wire import (I64, LEN, SGROUP, VARINT, WIRE_TYPE_NAMES, Field, double_from
 __all__ = ["MAX_DEPTH", "MAX_FIELDS", "Budget", "Message", "UnknownField", "decode_message", "decode_value", "store",
            "unknown_field", "wire_type_ok"]
 
-#: Deepest message nesting accepted (protobuf's own default recursion limit is 100).
-MAX_DEPTH = 100
+#: Deepest message nesting accepted: the suite's recursion cap of 64 (protobuf's own default limit is 100; real
+#: descriptors nest far less deeply).
+MAX_DEPTH = 64
 #: Most fields decoded for one top-level message.
 MAX_FIELDS = 2_000_000
 

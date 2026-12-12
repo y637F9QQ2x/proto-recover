@@ -41,8 +41,10 @@ def test_macho_object_fixture():
 def test_go_fixture_maps_bss_too():
     binary = loaded("go")
     assert binary.format == "elf" and ".noptrbss" in {s.name for s in binary.sections}
+    bss = next(s for s in binary.sections if s.name == ".noptrbss")
+    assert binary.image.read(bss.start, bss.end - bss.start) == bytes(bss.end - bss.start)  # zero-filled memory
     info = expected("go")
-    assert len(info["files"]) == 11
+    assert len(info["files"]) == 7
 
 
 def test_raw_fallback():

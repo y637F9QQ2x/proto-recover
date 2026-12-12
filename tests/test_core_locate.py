@@ -4,10 +4,12 @@ import gzip
 import io
 import random
 import struct
+import types
 import zlib
 
 import pytest
 
+from proto_recover.core import image as image_module, locate as locate_module
 from proto_recover.core.errors import AnalysisCancelled, ParseError
 from proto_recover.core.image import MemoryImage, Region, SectionHint, SymbolHint
 from proto_recover.core.locate import LocateOptions, decode_at, inflate, locate, symbol_kind, unique_files
@@ -261,6 +263,51 @@ def test_cancel_and_progress():
         locate(image(gz(raw) * 70), options=LocateOptions(filenames=False), should_cancel=lambda: True)
     with pytest.raises(AnalysisCancelled):
         locate(img, symbols=[SymbolHint("x", 0)] * 300, should_cancel=lambda: True)
+
+
+def test_cancellation_is_polled_by_time_not_only_by_count(monkeypatch):
+    clock = [0.0]
+
+    def monotonic():
+        clock[0] += 0.1  # every stream takes a tenth of a second
+        return clock[0]
+
+    monkeypatch.setattr(locate_module, "time", types.SimpleNamespace(monotonic=monotonic))
+    tried = []
+    real = locate_module._inflate
+    monkeypatch.setattr(locate_module, "_inflate", lambda *args: tried.append(1) or real(*args))
+    asked = []
+
+    def cancel():
+        asked.append(len(tried))
+        return bool(tried)
+
+    stream = gz(blob_bytes(TEN))
+    with pytest.raises(AnalysisCancelled):
+        locate(image(*(stream + b"\x00" for _ in range(10))), options=LocateOptions(filenames=False),
+               should_cancel=cancel)
+    assert len(tried) == 1 and asked[-1] == 1  # asked after the first stream, not after 64 of them
+    monkeypatch.setattr(image_module, "SEARCH_WINDOW", 7)
+    with pytest.raises(AnalysisCancelled):  # a long byte search asks between its windows
+        locate(image(bytes(200)), options=LocateOptions(compressed=False), should_cancel=lambda: True)
+
+
+def test_covered_ranges_merge_when_they_overlap():
+    covered = locate_module._Covered()
+    covered.add(0, 100)
+    covered.add(10, 20)  # inside the first: it used to hide the rest of the first range
+    assert 50 in covered and 99 in covered and 100 not in covered and -1 not in covered
+    rng = random.Random(5)
+    for _ in range(20):
+        covered, spans = locate_module._Covered(), []
+        for _ in range(50):  # 1000 adds in all
+            start = rng.randrange(1000)
+            end = start + rng.randrange(60)
+            covered.add(start, end)
+            spans.append((start, end))
+        assert covered.starts == sorted(covered.starts)
+        for addr in range(-1, 1100):
+            assert (addr in covered) == any(s <= addr < e for s, e in spans), (addr, spans)
 
 
 def test_decode_at():

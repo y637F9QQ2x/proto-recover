@@ -62,7 +62,7 @@ CLASS_METHODS = {
 CLASS_ATTRIBUTES = {
     ("binaryview.py", "BinaryView"): ["start", "end", "arch", "file", "segments", "sections", "functions",
                                       "address_size", "endianness", "session_data", "address_comments"],
-    ("binaryview.py", "Segment"): ["start", "end", "readable", "writable", "executable"],
+    ("binaryview.py", "Segment"): ["start", "end", "data_length", "readable", "writable", "executable"],
     ("binaryview.py", "Section"): ["name", "start", "end"],
     ("function.py", "Function"): ["comments"],
     ("filemetadata.py", "FileMetadata"): ["filename", "session_id"],

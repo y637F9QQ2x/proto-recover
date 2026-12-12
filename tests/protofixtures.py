@@ -1,28 +1,30 @@
-"""Test helpers: descriptor builders, the bundled fixtures and fake views made from them."""
+"""Test helpers: descriptor builders, the fixture binaries and fake views made from them."""
 
 from __future__ import annotations
 
 import functools
 import gzip
 import json
+import struct
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
 from proto_recover.core.binfmt import LoadedBinary, load_binary
 from proto_recover.core.descriptor import FileBlob, parse_descriptor_set
+from proto_recover.core.image import MemoryImage, Region
 from proto_recover.core.wire import encode_varint, len_field, varint_field
 
+import synthbin
+
 DATA = Path(__file__).resolve().parent / "data"
-BINARIES = {
-    "cpp36": "cpp_protobuf36_x86_64.elf",
-    "cpp321": "cpp_protobuf321_x86_64.elf",
-    "mingw": "mingw_mimic_x86_64.exe",
+#: Small files built from the fixture protos (tests/data/PROVENANCE.md), stored gzip-compressed.
+STORED = {
     "macho": "clang_mimic_arm64_macho.o",
-    "go": "go_protobuf_v1.36.12_x86_64.elf",
-    "golegacy": "go_golang_protobuf_v1.3.5_x86_64.elf",
     "pyc": "python_p3_pb2.pyc",
     "pyz": "python_p2_pb2_pyz_entry.zlib",
 }
+#: Every fixture binary: the stored ones and the synthetic ones tests/synthbin.py builds in memory.
+BINARIES = tuple(sorted(set(STORED) | set(synthbin.BUILDERS)))
 FIXTURE_FILES = ("fixtures/opts.proto", "fixtures/base.proto", "fixtures/p2.proto", "fixtures/p3.proto",
                  "fixtures/ed2023.proto", "fixtures/ed2024.proto", "ten1.proto", "fixtures/legacy.proto",
                  "fixtures/deeply/nested/directory_with_a_rather_long_name_to_force_two_byte_lengths/"
@@ -31,7 +33,9 @@ FIXTURE_FILES = ("fixtures/opts.proto", "fixtures/base.proto", "fixtures/p2.prot
 
 @functools.lru_cache(maxsize=None)
 def binary_bytes(key: str) -> bytes:
-    return gzip.decompress((DATA / (BINARIES[key] + ".gz")).read_bytes())
+    if key in STORED:
+        return gzip.decompress((DATA / (STORED[key] + ".gz")).read_bytes())
+    return synthbin.build(key).data
 
 
 @functools.lru_cache(maxsize=None)
@@ -45,7 +49,10 @@ def manifest() -> Dict:
 
 
 def expected(key: str) -> Dict:
-    return manifest()[BINARIES[key]]
+    """What the analysis must find in the fixture binary ``key`` (fixtures.json, or the synthetic builder's record)."""
+    if key in STORED:
+        return manifest()[STORED[key]]
+    return synthbin.build(key).manifest
 
 
 @functools.lru_cache(maxsize=None)
@@ -197,6 +204,66 @@ def marshal_bytes(payload: bytes) -> bytes:
     return b"s" + len(payload).to_bytes(4, "little") + payload
 
 
-__all__ = ["DATA", "BINARIES", "FIXTURE_FILES", "binary_bytes", "blob_bytes", "descriptor_blobs",
-           "descriptor_set", "descriptor_set_bytes", "encode_varint", "enum", "expected", "field", "file", "golden",
+#: Where :func:`cpp_table_image` puts the descriptor and its tables.
+TABLE_BLOB = 0x10010
+TABLE_DATA = 0x20000
+_TABLE_SIZE = 72
+
+
+def cpp_table_image(blob: bytes, name: str, num_messages: int, *, tables: int = 1) -> MemoryImage:
+    """A 64-bit image with ``blob`` (the file ``name``) at :data:`TABLE_BLOB` and C++ ``DescriptorTable`` objects.
+
+    ``tables`` tables at :data:`TABLE_DATA` (72 bytes apart) all point at the
+    blob, its file name and one shared array of ``num_messages`` default
+    instance pointers; the instances are zeroed objects (no vtable).
+    """
+    filename = TABLE_BLOB + len(blob) + 16
+    rodata = bytes(16) + blob + bytes(16) + name.encode("utf-8") + b"\x00"
+    array = TABLE_DATA + tables * _TABLE_SIZE
+    objects = array + 8 * num_messages
+    data = bytearray()
+    for _ in range(tables):
+        data += struct.pack("<BBxxi", 0, 0, len(blob))
+        data += struct.pack("<QQQQiiQQQ", TABLE_BLOB, filename, 0, 0, 0, num_messages, 0, array, 0)
+    data += b"".join(struct.pack("<Q", objects + 8 * index) for index in range(num_messages))
+    data += bytes(8 * num_messages)
+    return MemoryImage([Region(TABLE_BLOB - 16, rodata, ".rodata"), Region(TABLE_DATA, bytes(data), ".data",
+                                                                            writable=True)])
+
+
+def group_tower(depth: int, copies: int = 3) -> bytes:
+    """Group bodies nested ``depth`` deep, each used by ``copies`` group fields named ``g`` (protoc writes one)."""
+    body = message("G")
+    for level in range(depth - 1, 0, -1):
+        body = message("G", [field("g", n + 1, 10, 1, ".p.M" + ".G" * (level + 1)) for n in range(copies)],
+                       nested=[body])
+    top = message("M", [field("g", n + 1, 10, 1, ".p.M.G") for n in range(copies)], nested=[body])
+    return file("g.proto", package="p", messages=[top])
+
+
+#: Where :func:`go_types_candidates` puts the backing arrays and, from ``+ 0x100``, the slice headers.
+GO_DATA = 0x10000
+
+
+def go_types_candidates(groups: Sequence[tuple]) -> MemoryImage:
+    """goTypes candidates for a one-message layout, ``groups`` = ``(Go kind, header count)`` per backing array.
+
+    Array ``i`` (at ``GO_DATA + 16 * i``) holds one element whose type
+    descriptor has the Go kind given (22 is a pointer, as a message needs);
+    the slice headers ``(array, 1, 1)`` follow from ``GO_DATA + 0x100``.
+    """
+    rodata = bytearray(0x40 * len(groups))
+    arrays = bytearray()
+    headers = bytearray()
+    for index, (kind, count) in enumerate(groups):
+        rodata[0x40 * index + 23] = kind
+        arrays += struct.pack("<QQ", 0x1000 + 0x40 * index, 0)
+        headers += struct.pack("<QQQ", GO_DATA + 16 * index, 1, 1) * count
+    data = bytes(arrays).ljust(0x100, b"\x00") + bytes(headers)
+    return MemoryImage([Region(0x1000, bytes(rodata), ".rodata"), Region(GO_DATA, data, ".data", writable=True)])
+
+
+__all__ = ["BINARIES", "DATA", "FIXTURE_FILES", "GO_DATA", "STORED", "TABLE_BLOB", "TABLE_DATA", "binary_bytes",
+           "blob_bytes", "cpp_table_image", "descriptor_blobs", "descriptor_set", "descriptor_set_bytes",
+           "encode_varint", "enum", "expected", "field", "file", "go_types_candidates", "golden", "group_tower",
            "loaded", "manifest", "marshal_bytes", "message", "method", "service"]

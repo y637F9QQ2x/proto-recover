@@ -96,6 +96,8 @@ class Registry:
         self.conflicts: List[str] = []
         self._extensions: Optional[Dict[Tuple[str, int], Symbol]] = None
         self._aliases: Dict[str, Optional[str]] = {}
+        #: Recovered names by their last "/" component (built when an import path is first looked up).
+        self._by_base: Optional[Dict[str, List[str]]] = None
         self._root = _Node()
         self._last_scopes: Tuple[str, List[_Node]] = ("", [])
         self._chars = 0
@@ -149,6 +151,7 @@ class Registry:
         self.files[name] = file
         self._extensions = None
         self._aliases = {}
+        self._by_base = None
         self._last_scopes = ("", [])
         package = str(file.get("package", ""))
         parts = package.split(".") if package else []
@@ -302,25 +305,33 @@ class Registry:
         Some generators register a file under a shorter name than the path
         others import it by (gogo protobuf registers ``gogo.proto``, which is
         imported as ``github.com/gogo/protobuf/gogoproto/gogo.proto``).  The
-        longest recovered name the path ends with is taken.
+        longest recovered name the path ends with (after a ``/``) is taken.
+        A name the path ends with has the path's last component as its own,
+        so only the names with that last component are compared: the cost is
+        the length of the path, not its square (paths come from the binary).
         """
         if path in self.files:
             return path
         if path in self._aliases:
             return self._aliases[path]
-        alias = None
-        cut = path.find("/")
-        while cut >= 0:  # the tails after each "/", longest (most specific) first
-            if path[cut + 1:] in self.files:
-                alias = path[cut + 1:]
-                break
-            cut = path.find("/", cut + 1)
+        if self._by_base is None:
+            self._by_base = {}
+            for name in self.files:
+                self._by_base.setdefault(name.rsplit("/", 1)[-1], []).append(name)
+        base = path.rsplit("/", 1)[-1]
+        candidates = [name for name in self._by_base.get(base, ()) if path.endswith("/" + name)]
+        alias = max(candidates, key=len) if candidates else None
         self._aliases[path] = alias
         return alias
 
-    def visible_files(self, name: str) -> FrozenSet[str]:
-        """Files whose definitions ``name`` may use: itself, its imports (option imports too) and their public imports."""
-        file = self.files.get(name)
+    def visible_files(self, name: str, file: Optional[Message] = None) -> FrozenSet[str]:
+        """Files whose definitions ``name`` may use: itself, its imports (option imports too) and their public imports.
+
+        ``file`` is the descriptor to start from when it is not the one
+        registered under ``name`` (a second, different file of that name).
+        """
+        if file is None:
+            file = self.files.get(name)
         if file is None:
             return frozenset({name})
         seen: Set[str] = {name}
@@ -341,17 +352,19 @@ class Registry:
                         pending.append(str(deps[index]))
         return frozenset(seen)
 
-    def missing_dependencies(self, name: str) -> List[str]:
-        """Imports of ``name`` that were not recovered under any name (protoc's own files excluded)."""
-        file = self.files.get(name)
+    def missing_dependencies(self, name: str, file: Optional[Message] = None) -> List[str]:
+        """Imports of ``name`` (or of ``file``) that were not recovered under any name (protoc's own files excluded)."""
+        if file is None:
+            file = self.files.get(name)
         if file is None:
             return []
         return [str(d) for d in file.list("dependency") + file.list("option_dependency")
                 if self.import_alias(str(d)) is None and not str(d).startswith("google/protobuf/")]
 
-    def aliased_dependencies(self, name: str) -> List[Tuple[str, str]]:
-        """``(import path, recovered name)`` of imports of ``name`` recovered under a shorter name."""
-        file = self.files.get(name)
+    def aliased_dependencies(self, name: str, file: Optional[Message] = None) -> List[Tuple[str, str]]:
+        """``(import path, recovered name)`` of imports of ``name`` (or of ``file``) recovered under a shorter name."""
+        if file is None:
+            file = self.files.get(name)
         if file is None:
             return []
         result = []

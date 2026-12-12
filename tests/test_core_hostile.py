@@ -8,13 +8,15 @@ The new fast paths are checked against straightforward reference versions.
 
 from __future__ import annotations
 
+import gzip
 import random
 import struct
+import time
 import zlib
 
 import pytest
 
-from proto_recover.core import binfmt, cpp, locate as locate_module, recover as recover_module, \
+from proto_recover.core import binfmt, cpp, golang, locate as locate_module, recover as recover_module, \
     registry as registry_module
 from proto_recover.core.binfmt import load_binary, load_elf, load_macho
 from proto_recover.core.descriptor import (NAME_LOAD_BASE, NAME_LOAD_PER_BYTE, name_load, parse_descriptor_set,
@@ -23,14 +25,14 @@ from proto_recover.core.emit import MAX_NAME_CANDIDATES, render_file
 from proto_recover.core.errors import LimitError, ParseError
 from proto_recover.core.golang import go_types_layout, match_go_types
 from proto_recover.core.image import MemoryImage, Region, SectionHint, SymbolHint
-from proto_recover.core.locate import LocateOptions, _inflate, locate
+from proto_recover.core.locate import LocateOptions, _inflate, _message_count, locate
 from proto_recover.core.message import MAX_DEPTH, decode_message
 from proto_recover.core.recover import analyze_image, descriptor_set, export_plan
 from proto_recover.core.registry import AGGREGATES, TYPES, Registry
 from proto_recover.core.wire import len_field
 
-from protofixtures import (FIXTURE_FILES, blob_bytes, descriptor_set_bytes, enum, field, file, loaded, message, method,
-                           service)
+from protofixtures import (FIXTURE_FILES, GO_DATA, blob_bytes, cpp_table_image, descriptor_set_bytes, enum, field,
+                           file, go_types_candidates, group_tower, loaded, message, method, service)
 
 
 def decoded(data: bytes):
@@ -481,11 +483,158 @@ def test_stream_search_has_an_input_budget():
 
 def test_inflate_feeds_a_non_stream_one_small_chunk():
     junk = bytes(random.Random(3).randrange(256) for _ in range(1 << 16))
-    result, fed = _inflate(b"\x78\x9c" + junk, 0, False, 1 << 20, 1 << 20)
-    assert result is None and fed <= 1024
+    result, fed, produced = _inflate(b"\x78\x9c" + junk, 0, False, 1 << 20, 1 << 20)
+    assert result is None and fed <= 1024 and produced <= (1 << 20) + 1
     stream = zlib.compress(b"x" * 300000, 9)
-    result, fed = _inflate(stream + b"tail", 0, False, 1 << 20, 1 << 20)
-    assert result == (b"x" * 300000, len(stream)) and fed == len(stream) + 4
+    result, fed, produced = _inflate(stream + b"tail", 0, False, 1 << 20, 1 << 20)
+    assert result == (b"x" * 300000, len(stream)) and fed == len(stream) + 4 and produced == 300000
+    result, fed, produced = _inflate(stream, 0, False, 1000, 1 << 20)
+    assert result is None and produced == 1001  # a stream that decompresses to too much still counts its work
+
+
+def test_symbol_slices_that_share_one_stream_inflate_it_once():
+    bomb = gzip.compress(bytes(40 << 20), 9, mtime=0)  # about 40 KB that inflate to 40 MiB
+    headers = b"".join(struct.pack("<QQQ", 0x100000, len(bomb), len(bomb)) for _ in range(20))
+    img = MemoryImage([Region(0x1000, headers, ".data", writable=True), Region(0x100000, bomb, ".rodata")])
+    symbols = [SymbolHint(f"pkg.fileDescriptor_{index:016x}", 0x1000 + 24 * index) for index in range(20)]
+    result = locate(img, symbols=symbols, options=LocateOptions(filenames=False, compressed=False))
+    assert result.found == () and result.stats["streams_tried"] == 1
+    assert result.stats["decompressed_bytes"] <= LocateOptions().max_stream_output + 1
+
+
+def test_rejected_streams_count_toward_the_output_budget():
+    limit = 1 << 16
+    streams = [gzip.compress(bytes([index + 1]) * (2 * limit), 9, mtime=0) for index in range(8)]
+    img = image_of(*(bytes(16) + stream for stream in streams))
+    options = LocateOptions(filenames=False, max_stream_output=limit, max_total_output=3 * limit)
+    starts, address = [], 0x1000
+    for stream in streams:
+        starts.append(address + 16)
+        address += 16 + len(stream)
+    symbols = [SymbolHint(f"pkg.fileDescriptor_{index:016x}", start) for index, start in enumerate(starts)]
+    scanned = locate(img, options=options)
+    followed = locate(img, symbols=symbols, options=LocateOptions(
+        filenames=False, compressed=False, max_stream_output=limit, max_total_output=3 * limit))
+    for result in (scanned, followed):
+        assert result.found == () and result.stats["streams_inflated"] == 0
+        assert result.stats["streams_tried"] <= 4 and result.stats["decompressed_bytes"] <= 4 * (limit + 1)
+        assert any("MiB of output" in w for w in result.warnings)
+
+
+def test_the_symbol_path_has_the_stream_input_budget():
+    img = image_of(gzip.compress(blob_bytes("ten1.proto"), mtime=0))
+    symbol = [SymbolHint("pkg.fileDescriptor_0011223344556677", 0x1000)]
+    starved = locate(img, symbols=symbol, options=LocateOptions(filenames=False, compressed=False,
+                                                                stream_work_per_byte=0, stream_work_base=0))
+    assert starved.found == () and starved.stats["streams_tried"] == 0
+    assert any("compressed bytes" in w for w in starved.warnings)
+    assert locate(img, symbols=symbol, options=LocateOptions(filenames=False, compressed=False)).found
+
+
+def test_the_total_output_cap_follows_the_suite_limit():
+    assert LocateOptions().max_total_output <= 256 << 20
+
+
+def wide_file(count: int, package: str = "p") -> bytes:
+    """A descriptor with ``count`` empty nested messages: two bytes each, one decoded message each."""
+    return file("w.proto", package=package, messages=[message("M", extra=len_field(3, b"") * count)])
+
+
+def test_copies_of_one_stream_share_one_decoded_tree():
+    count = 20000
+    stream = gzip.compress(wide_file(count), mtime=0)
+    result = locate(image_of(*(bytes(8) + stream for _ in range(8))), options=LocateOptions(filenames=False))
+    assert len(result.found) == 8 and len({id(f.file) for f in result.found}) == 1
+    assert _message_count(result.found[0].file) == count + 2  # the file, M and the nested messages
+
+
+def test_decoded_messages_kept_are_capped():
+    count = 20000
+    streams = [gzip.compress(wide_file(count, f"p{index}"), mtime=0) for index in range(4)]
+    result = locate(image_of(*(bytes(8) + stream for stream in streams)),
+                    options=LocateOptions(filenames=False, max_total_messages=50_000))
+    assert 0 < len(result.found) <= 2 and sum(_message_count(f.file) for f in result.found) <= 50_000
+    assert any("stopped keeping descriptors after" in w for w in result.warnings)
+
+
+# --------------------------------------------------------------------------- amplification by sharing
+
+
+def test_a_group_body_is_printed_once_however_many_fields_use_it():
+    depth, copies = 12, 3
+    blob = group_tower(depth, copies)
+    assert len(blob) < 1500
+    tree = decoded(blob)
+    rendered = render_file(tree, Registry([tree]))
+    assert rendered.text.count("group G = 1 {") == depth  # one body per level, not copies ** depth
+    notes = [w for w in rendered.warnings if "cannot be written as a group here" in w]
+    assert len(notes) == depth * (copies - 1)
+    assert len(rendered.text) < 8 * len(blob)
+    [item] = export_plan(analyze_image(image_of(bytes(8), blob, bytes(8))))
+    assert item.text.count("group G = 1 {") == depth
+
+
+def test_tables_that_share_one_instance_array_name_it_once(monkeypatch):
+    count, tables = 2000, 64
+    blob = file("t.proto", package="p", syntax="proto3", messages=[message(f"M{i}") for i in range(count)])
+    img = cpp_table_image(blob, "t.proto", count, tables=tables)
+    calls = []
+    real = recover_module.instance_labels
+
+    def counting(*args):
+        calls.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(recover_module, "instance_labels", counting)
+    [item] = analyze_image(img).files
+    assert len(item.cpp_tables) == tables and len(calls) == 1
+    assert len({id(t.instances) for t in item.cpp_tables}) == 1 and len(item.cpp_tables[0].instances) == count
+    monkeypatch.setattr(cpp, "MAX_INSTANCE_LABELS", count - 1)
+    capped = analyze_image(img)
+    assert [t.instances for t in capped.files[0].cpp_tables] == [()] * tables
+    assert any("stopped naming default instances after" in w for w in capped.warnings)
+
+
+def test_go_types_headers_that_share_an_array_check_it_once(monkeypatch):
+    calls = []
+    real = golang._check
+    monkeypatch.setattr(golang, "_check", lambda *args: calls.append(args[1]) or real(*args))
+    layout = [golang.GoTypeEntry("message", "p.M")]
+    for kind in (22, 5):  # a pointer type as expected (verified), then an int32 (only the layout fits)
+        calls.clear()
+        cache: dict = {}
+        assert match_go_types(go_types_candidates([(kind, 100)]), layout, cache) is None
+        assert len(calls) == 1 and list(cache.values()) == [None]  # nothing per element is kept
+    calls.clear()
+    match = match_go_types(go_types_candidates([(5, 50), (22, 1)]), layout)
+    assert match is not None and match.kinds_checked
+    assert (match.header, match.array) == (GO_DATA + 0x100 + 24 * 50, GO_DATA + 16)
+    assert len(calls) == 3  # each array once, then the winner's elements
+
+
+def test_import_paths_with_a_million_components_resolve_in_linear_time():
+    reg = Registry([decoded(file("y.proto", package="p")), decoded(file("b/x.proto", package="q"))], builtins=False)
+    started = time.monotonic()
+    assert reg.import_alias("a/" * 1_000_000 + "z.proto") is None
+    assert reg.import_alias("a/" * 1_000_000 + "b/x.proto") == "b/x.proto"
+    assert time.monotonic() - started < 30  # an algorithmic bound: the quadratic search took hours
+
+
+@pytest.mark.parametrize("dependency", ["d" * 5000 + ".proto", "a\x01b.proto"])
+def test_implausible_import_names_reject_strict_blobs(dependency):
+    bare = file("g.proto", syntax="proto3", deps=[dependency])
+    with pytest.raises(ParseError, match="implausible dependency names"):
+        read_file_descriptor(bare, 0, length=len(bare), strict=True)
+    assert "implausible dependency names" in read_file_descriptor(bare, 0, length=len(bare)).warnings[0]
+    options = LocateOptions(filenames=False)
+    assert locate(image_of(bytes(8), gzip.compress(bare, mtime=0), bytes(8)), options=options).found == ()
+    # with more in front of the import, the stream's name search may keep that part, never the import
+    packaged = file("g.proto", package="p", syntax="proto3", deps=[dependency])
+    found = locate(image_of(bytes(8), gzip.compress(packaged, mtime=0), bytes(8)), options=options).found
+    assert all(not f.file.list("dependency") and not f.exact for f in found)
+    optional = file("g.proto", syntax="proto3", option_deps=[dependency])
+    warnings = read_file_descriptor(optional, 0, length=len(optional)).warnings
+    assert any("implausible option dependency names" in w for w in warnings)
 
 
 # --------------------------------------------------------------------------- fast paths for large binaries

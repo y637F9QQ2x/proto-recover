@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, List, Sequence, Tuple
 
-from .image import MemoryImage
+from .image import MemoryImage, find
 
 __all__ = ["Hint", "RUNTIMES", "runtime_hints"]
 
@@ -56,7 +56,7 @@ def _label(marker: bytes) -> str:
 
 
 def _present(regions: Sequence[bytes], marker: bytes) -> bool:
-    return any(marker in data for data in regions)
+    return any(find(data, marker) >= 0 for data in regions)
 
 
 def runtime_hints(image: MemoryImage, extra: Iterable[bytes] = ()) -> List[Hint]:

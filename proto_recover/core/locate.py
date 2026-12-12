@@ -23,16 +23,18 @@ Search order (a blob found by an earlier step is not searched again):
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import hashlib
 import heapq
+import time
 import zlib
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .descriptor import MAX_BLOB, MAX_NAME, FileBlob, read_file_descriptor, scan_file_descriptor
-from .errors import AnalysisCancelled, ParseError
-from .image import MemoryImage, Region, SectionHint, SymbolHint
+from .errors import POLL_INTERVAL, AnalysisCancelled, ParseError
+from .image import MemoryImage, Region, SectionHint, SymbolHint, find
 from .message import Message
 from .wire import read_varint
 
@@ -120,9 +122,14 @@ class LocateOptions:
     max_blobs: int = 20000
     #: Compressed streams tried at most (most candidates are not streams at all and fail at once).
     max_streams: int = 200000
-    #: Largest decompressed stream, and the total decompressed across all streams.
+    #: Largest decompressed stream, and the total decompressed across all streams (streams that turn out to
+    #: decompress to too much or to no descriptor count too).
     max_stream_output: int = 32 << 20
-    max_total_output: int = 512 << 20
+    max_total_output: int = 256 << 20
+    #: Decoded messages kept across all descriptors (copies of identical bytes share one decoded tree).  Real
+    #: descriptors take about 30 bytes per message; a crafted one can take two, and every message kept costs
+    #: a few hundred bytes of memory.
+    max_total_messages: int = 4_000_000
     #: Largest compressed stream read.
     max_stream_input: int = 16 << 20
     #: Bytes that candidates which turn out not to be descriptors may make the search decode, per byte of the
@@ -166,11 +173,14 @@ def inflate(data, pos: int, *, gzip: bool, limit: int, max_input: int = 16 << 20
     return _inflate(data, pos, gzip, limit, max_input)[0]
 
 
-def _inflate(data, pos: int, gzip: bool, limit: int, max_input: int) -> Tuple[Optional[Tuple[bytes, int]], int]:
-    """:func:`inflate` and how many compressed bytes it fed to the decompressor (the work it did).
+def _inflate(data, pos: int, gzip: bool, limit: int,
+             max_input: int) -> Tuple[Optional[Tuple[bytes, int]], int, int]:
+    """:func:`inflate`, how many compressed bytes it fed to the decompressor and how many it produced.
 
-    The input goes in growing chunks, so a candidate that is not a stream
-    (nearly all of them) stops after the first small chunk.
+    Fed and produced bytes are the work done, also for a stream that is
+    rejected (at most ``limit + 1`` bytes are produced).  The input goes in
+    growing chunks, so a candidate that is not a stream (nearly all of them)
+    stops after the first small chunk.
     """
     decompressor = zlib.decompressobj(31 if gzip else 15)
     view = memoryview(data)
@@ -184,34 +194,58 @@ def _inflate(data, pos: int, gzip: bool, limit: int, max_input: int) -> Tuple[Op
         try:
             output += decompressor.decompress(chunk, limit + 1 - len(output))
         except zlib.error:
-            return None, fed - pos
+            return None, fed - pos, len(output)
         if len(output) > limit:
-            return None, fed - pos  # it decompresses to too much
+            return None, fed - pos, len(output)  # it decompresses to too much
         if decompressor.eof:
-            return (bytes(output), fed - pos - len(decompressor.unused_data)), fed - pos
+            return (bytes(output), fed - pos - len(decompressor.unused_data)), fed - pos, len(output)
         step = min(step * 2, _LAST_CHUNK)
-    return None, fed - pos  # truncated, or longer than max_input
+    return None, fed - pos, len(output)  # truncated, or longer than max_input
 
 
-def _occurrences(data, magic: bytes, gzip: bool) -> Iterator[Tuple[int, bool]]:
+def _occurrences(data, magic: bytes, gzip: bool,
+                 tick: Optional[Callable[[], None]] = None) -> Iterator[Tuple[int, bool]]:
     """``(offset, gzip)`` of every occurrence of a stream header ``magic`` in ``data``, in order."""
-    pos = data.find(magic)
+    pos = find(data, magic, tick=tick)
     while pos >= 0:
         yield pos, gzip
-        pos = data.find(magic, pos + 1)
+        pos = find(data, magic, pos + 1, tick=tick)
+
+
+def _message_count(root: Message) -> int:
+    """How many :class:`Message` objects the decoded tree ``root`` holds (``root`` included; no recursion)."""
+    count = 0
+    stack: List[object] = [root]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Message):
+            count += 1
+            stack.extend(item.values.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return count
 
 
 class _Covered:
-    """Address ranges already claimed by a blob (sorted, non-overlapping)."""
+    """Address ranges already claimed by a blob (sorted, non-overlapping: overlapping ranges are merged)."""
 
     def __init__(self) -> None:
         self.starts: List[int] = []
         self.ends: List[int] = []
 
     def add(self, start: int, end: int) -> None:
-        index = bisect.bisect_left(self.starts, start)
-        self.starts.insert(index, start)
-        self.ends.insert(index, end)
+        index = bisect.bisect_right(self.starts, start) - 1
+        if index >= 0 and self.ends[index] >= start:  # the range before reaches the new one: extend it
+            start = self.starts[index]
+            end = max(end, self.ends[index])
+        else:
+            index += 1
+        last = index
+        while last < len(self.starts) and self.starts[last] <= end:  # absorb the ranges the new one reaches
+            end = max(end, self.ends[last])
+            last += 1
+        self.starts[index:last] = [start]
+        self.ends[index:last] = [end]
 
     def __contains__(self, addr: int) -> bool:
         index = bisect.bisect_right(self.starts, addr) - 1
@@ -297,18 +331,41 @@ class _Search:
         self.covered = _Covered()
         self.warnings: List[str] = []
         self.stats: Dict[str, int] = {"name_hits": 0, "streams_tried": 0, "streams_inflated": 0,
-                                      "inflated_bytes": 0, "rejected_bytes": 0, "stream_input_bytes": 0}
+                                      "inflated_bytes": 0, "decompressed_bytes": 0, "rejected_bytes": 0,
+                                      "stream_input_bytes": 0}
         self.full = False
         self.scan_work_left = options.scan_work_per_byte * image.size + options.scan_work_base
         self.stream_work_left = options.stream_work_per_byte * image.size + options.stream_work_base
+        self.messages_left = options.max_total_messages
         self.tried_symbols: Set[Tuple[int, bool]] = set()
+        #: ``(start, end)`` of every compressed stream tried: the same bytes under the same input limit.
+        self.tried_streams: Set[Tuple[int, int]] = set()
+        #: The decoded tree kept for each distinct blob (SHA-256 of its bytes): copies share it.
+        self.by_digest: Dict[bytes, Message] = {}
         self._ticks = 0
+        self._next_poll = time.monotonic() + POLL_INTERVAL
 
     # -- bookkeeping
     def tick(self, every: int = 1) -> None:
+        """Ask the cancel callback every ``every`` calls, and whenever :data:`POLL_INTERVAL` seconds passed."""
         self._ticks += 1
-        if self.cancel is not None and self._ticks % every == 0 and self.cancel():
-            raise AnalysisCancelled("search cancelled")
+        if self.cancel is None:
+            return
+        now = time.monotonic()
+        if self._ticks % every == 0 or now >= self._next_poll:
+            self._next_poll = now + POLL_INTERVAL
+            if self.cancel():
+                raise AnalysisCancelled("search cancelled")
+
+    def poll(self) -> None:
+        """The time-based part of :meth:`tick` (between the windows of a long byte search)."""
+        if self.cancel is None:
+            return
+        now = time.monotonic()
+        if now >= self._next_poll:
+            self._next_poll = now + POLL_INTERVAL
+            if self.cancel():
+                raise AnalysisCancelled("search cancelled")
 
     def say(self, text: str) -> None:
         if self.progress is not None:
@@ -338,6 +395,19 @@ class _Search:
             self.full = True
             self.warn(f"stopped after {self.options.max_blobs} descriptors")
             return False
+        digest = hashlib.sha256(found.data).digest()
+        kept = self.by_digest.get(digest)
+        if kept is not None and kept.get("name") == found.name:
+            found = dataclasses.replace(found, file=kept)  # a copy of bytes already kept: share the decoded tree
+        else:
+            count = _message_count(found.file)
+            if count > self.messages_left:
+                self.full = True
+                self.warn(f"stopped keeping descriptors after {self.options.max_total_messages - self.messages_left} "
+                          "decoded messages")
+                return False
+            self.messages_left -= count
+            self.by_digest[digest] = found.file
         self.found.append(found)
         if cover:
             start, end = found.span
@@ -358,7 +428,7 @@ class _Search:
             data = region.data
             pos, stop = lo - region.start, hi - region.start
             while pos < stop and not self.full and not self.exhausted:
-                tag = data.find(b"\n", pos, stop)
+                tag = find(data, b"\n", pos, stop, tick=self.poll)
                 if tag < 0:
                     break
                 self.tick(256)
@@ -427,7 +497,7 @@ class _Search:
     # -- 3. file names
     def scan_names(self, region: Region) -> None:
         data = region.data
-        pos = data.find(b".proto")
+        pos = find(data, b".proto", tick=self.poll)
         while pos >= 0 and not self.full and not self.exhausted:
             self.stats["name_hits"] += 1
             self.tick(512)
@@ -441,36 +511,48 @@ class _Search:
                         blob, marshal = result
                         self.add_blob(region, blob, METHOD_MARSHAL if marshal else METHOD_FILENAME, "")
                         break
-            pos = data.find(b".proto", pos + 1)
+            pos = find(data, b".proto", pos + 1, tick=self.poll)
 
     # -- 4. compressed streams
+    def _stream_budget_ok(self) -> bool:
+        """Whether another compressed stream may be tried (the stream count, output and input budgets)."""
+        if self.stats["streams_tried"] >= self.options.max_streams:
+            self.warn(f"stopped after trying {self.options.max_streams} compressed streams")
+            return False
+        if self.stats["decompressed_bytes"] >= self.options.max_total_output:
+            self.warn(f"stopped decompressing streams after {self.options.max_total_output >> 20} MiB of output")
+            return False
+        if self.stream_work_left <= 0:
+            self.warn(f"stopped decompressing streams after reading {self.stats['stream_input_bytes']} "
+                      "compressed bytes")
+            return False
+        return True
+
     def scan_streams(self, region: Region) -> None:
         data = region.data
-        headers = [_occurrences(data, _GZIP_MAGIC, True)] + [_occurrences(data, h, False) for h in _ZLIB_HEADERS]
+        headers = [_occurrences(data, _GZIP_MAGIC, True, self.poll)] + \
+            [_occurrences(data, h, False, self.poll) for h in _ZLIB_HEADERS]
         for pos, gzip in heapq.merge(*headers):  # in address order, without listing them all first
-            if self.full:
-                return
-            if self.stats["streams_tried"] >= self.options.max_streams:
-                self.warn(f"stopped after trying {self.options.max_streams} compressed streams")
-                return
-            if self.stats["inflated_bytes"] >= self.options.max_total_output:
-                self.warn(f"stopped decompressing streams after {self.options.max_total_output >> 20} MiB of output")
-                return
-            if self.stream_work_left < 0:
-                self.warn(f"stopped decompressing streams after reading {self.stats['stream_input_bytes']} "
-                          "compressed bytes")
+            if self.full or not self._stream_budget_ok():
                 return
             if region.start + pos in self.covered:
                 continue
-            self.tick(64)
             self._stream(region, pos, gzip=gzip)
 
     def _stream(self, region: Region, pos: int, *, gzip: bool, symbol: str = "",
                 limit_input: Optional[int] = None) -> bool:
-        self.stats["streams_tried"] += 1
+        if not self._stream_budget_ok():  # the symbol search comes here directly
+            return False
         max_input = min(self.options.max_stream_input, limit_input or self.options.max_stream_input)
-        result, fed = _inflate(region.data, pos, gzip, self.options.max_stream_output, max_input)
+        key = (region.start + pos, region.start + min(len(region.data), pos + max_input))
+        if key in self.tried_streams:  # the same bytes under the same input limit were tried already
+            return False
+        self.tried_streams.add(key)
+        self.tick(64)
+        self.stats["streams_tried"] += 1
+        result, fed, produced = _inflate(region.data, pos, gzip, self.options.max_stream_output, max_input)
         self.stats["stream_input_bytes"] += fed
+        self.stats["decompressed_bytes"] += produced
         self.stream_work_left -= fed
         if result is None:
             return False
@@ -488,7 +570,7 @@ class _Search:
                 return self.add(Found(address, blob.size, bytes(output), blob.file, method, region.name, True,
                                       stream_size=consumed, symbol=symbol, warnings=blob.warnings))
         added = False
-        pos_name = output.find(b".proto")
+        pos_name = find(output, b".proto", tick=self.poll)
         inner = _Covered()
         while pos_name >= 0 and not self.full and not self.exhausted:
             name_end = pos_name + 6
@@ -503,7 +585,7 @@ class _Search:
                                            region.name, blob.exact, stream_size=consumed, inner_offset=blob.start,
                                            symbol=symbol, warnings=blob.warnings), cover=False) or added
                     break
-            pos_name = output.find(b".proto", pos_name + 1)
+            pos_name = find(output, b".proto", pos_name + 1, tick=self.poll)
         if added:
             self.covered.add(address, address + consumed)
         return added

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import zlib
 
 import binaryninja as bn
 import pytest
@@ -9,7 +10,7 @@ from proto_recover import plugin
 from proto_recover.core.descriptor import parse_descriptor_set
 
 from bnviews import view_from_fixture
-from protofixtures import blob_bytes, expected, golden
+from protofixtures import blob_bytes, expected, file, golden
 
 
 @pytest.fixture(autouse=True)
@@ -73,9 +74,48 @@ def test_recover_files_without_extras_and_with_well_known(tmp_path):
     set_bool("showReport", False)
     bn.queue_response("get_directory_name_input", str(tmp_path))
     task = plugin.recover_files(view)
-    assert (tmp_path / "google" / "protobuf" / "descriptor.proto").is_file()
+    assert "message Empty {" in (tmp_path / "google" / "protobuf" / "empty.proto").read_text(encoding="utf-8")
+    assert "google/protobuf/empty.proto" in task.written
     assert plugin.DESCRIPTOR_SET_NAME not in task.written and not bn.REPORTS
     assert any(f"files written to {tmp_path}" in t for level, t, _g in bn.LOG if level == "info")
+
+
+def test_written_paths_are_distinct_and_leave_the_extras_alone(tmp_path, monkeypatch):
+    copies = [file("a.proto", package=f"p{index}", syntax="proto3") for index in range(3)]
+    stream = zlib.compress(b"\x00".join(copies) + b"\x00", 9)
+    named = file(plugin.JSON_NAME, package="x", syntax="proto3")  # a section blob needs no .proto name
+    view = bn.BinaryView(b"\x00" * 16 + named + b"\x00" * 16 + stream + b"\x00" * 16, start=0x1000,
+                         sections=[bn.Section("protodesc_cold", 0x1010, len(named))])
+    paths = []
+    real = plugin.write_files
+
+    def write_files(directory, outputs):
+        paths.extend(path for path, _data in outputs)
+        return real(directory, outputs)
+
+    monkeypatch.setattr(plugin, "write_files", write_files)
+    bn.queue_response("get_directory_name_input", str(tmp_path))
+    task = plugin.recover_files(view)
+    assert task.completed and len(paths) == len({p.lower() for p in paths}) == 6
+    assert json.loads((tmp_path / plugin.JSON_NAME).read_text(encoding="utf-8"))["tool"] == "proto-recover"
+    assert parse_descriptor_set((tmp_path / plugin.DESCRIPTOR_SET_NAME).read_bytes())
+
+
+def test_cancelling_while_writing_writes_nothing(tmp_path, monkeypatch):
+    view = view_from_fixture("cpp36", symbols=False)
+    writing = []
+    real = plugin.export_plan
+
+    def export_plan(*args, **kwargs):
+        writing.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(plugin, "export_plan", export_plan)
+    monkeypatch.setattr(plugin.RecoverTask, "_cancelled", lambda self: bool(writing))
+    bn.queue_response("get_directory_name_input", str(tmp_path))
+    task = plugin.recover_files(view)
+    assert writing and not task.completed and task.written == []
+    assert not any(tmp_path.iterdir()) and not bn.REPORTS
 
 
 def test_recover_files_cancelled_at_the_prompt():
@@ -176,9 +216,16 @@ def test_decode_here():
 def test_decode_here_keeps_the_stored_summary():
     view = view_from_fixture("cpp36", symbols=False)
     plugin.label_descriptors(view)
-    stored = view.query_metadata("proto_recover")
+    stored = view.query_metadata("proto_recover.state")
     plugin.decode_here(view, expected("cpp36")["files"]["ten1.proto"]["address"])
-    assert view.query_metadata("proto_recover") == stored and stored["files"] == 9
+    assert view.query_metadata("proto_recover.state") == stored and stored["files"] == 9
+
+
+def test_decode_here_cancelled_while_labeling_shows_nothing(monkeypatch):
+    view = view_from_fixture("cpp36", symbols=False)
+    monkeypatch.setattr(plugin.DecodeTask, "_cancelled", lambda self: True)
+    task = plugin.decode_here(view, expected("cpp36")["files"]["fixtures/p3.proto"]["address"])
+    assert not task.completed and task.text == "" and not bn.REPORTS
 
 
 def test_a_nanopb_build_is_named_when_nothing_is_found():

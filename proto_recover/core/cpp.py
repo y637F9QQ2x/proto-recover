@@ -28,14 +28,17 @@ from .image import MemoryImage
 from .message import Message
 
 __all__ = [
-    "InstanceLabel", "TableMatch", "class_names", "demangle", "filename_identifier", "find_tables",
-    "instance_labels", "itanium_name", "namespace", "protodef_symbol", "table_symbol", "typeinfo_name", "vtable_of",
+    "MAX_INSTANCE_LABELS", "InstanceLabel", "TableMatch", "class_names", "demangle", "filename_identifier",
+    "find_tables", "instance_labels", "itanium_name", "namespace", "protodef_symbol", "table_symbol", "typeinfo_name",
+    "vtable_of",
 ]
 
 MAX_DEPS = 100_000
 MAX_MESSAGES = 1_000_000
 #: Pointer-aligned copies of a descriptor's address checked as possible DescriptorTable members.
 MAX_POINTERS = 256
+#: Default instances named across one analysis (tables that list the same array are named once).
+MAX_INSTANCE_LABELS = 2_000_000
 #: C++ keywords; protoc appends ``_`` to a namespace or class name that is one.
 CPP_KEYWORDS = frozenset({
     "NULL", "alignas", "alignof", "and", "and_eq", "asm", "assert", "auto", "bitand", "bitor", "bool", "break", "case",

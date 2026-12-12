@@ -3,9 +3,9 @@
 protoc and protoc-gen-go serialize canonically (known fields in field-number
 order, packed only where descriptor.proto says so), so an encoder written
 straight from the schema must give back the exact bytes the toolchains
-produced.  The two differ in one place: protoc (C++) writes extension fields
-in number order among the others, protobuf-go writes them first ("the old
-marshaler encodes extensions at beginning").  The decoder keeps extensions
+produced (recorded in tests/data/*.binpb).  The two differ in one place:
+protoc (C++) writes extension fields in number order among the others,
+protobuf-go writes them before all other fields.  The decoder keeps extensions
 as unknown fields, so the encoder places those of an options or feature
 message (numbers from 1000) in the Go order for Go builds.  A decoder that
 dropped, mistyped or misread any value would fail here, independently of the
@@ -91,7 +91,7 @@ def test_every_fixture_descriptor_reencodes_exactly():
 
 
 @pytest.mark.parametrize("key", sorted(BINARIES))
-def test_descriptors_found_in_real_builds_reencode_exactly(key):
+def test_descriptors_found_in_the_fixture_binaries_reencode_exactly(key):
     binary = loaded(key)
     recovery = analyze_image(binary.image, binary.sections, binary.symbols)
     assert recovery.files

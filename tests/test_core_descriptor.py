@@ -106,6 +106,18 @@ def test_scan_never_reads_past_max_blob(monkeypatch):
         d.read_file_descriptor(raw)
 
 
+def test_package_names_longer_than_a_file_name_are_implausible():
+    longest = file("a.proto", package="a" * d.MAX_NAME, syntax="proto3", messages=[message("M")])
+    assert d.read_file_descriptor(longest).file.get("package") == "a" * d.MAX_NAME
+    raw = file("a.proto", package="a" * (d.MAX_NAME + 1), syntax="proto3", messages=[message("M")])
+    with pytest.raises(ParseError, match="nothing but a name"):  # the scan ends before the package
+        d.read_file_descriptor(raw)
+    with pytest.raises(ParseError, match="invalid package name"):
+        d.read_file_descriptor(raw, length=len(raw), strict=True)
+    blob = d.read_file_descriptor(raw, length=len(raw))
+    assert blob.exact and any("invalid package name" in w and len(w) < 120 for w in blob.warnings)
+
+
 def test_strict_scan_of_editions_without_edition():
     with pytest.raises(ParseError, match="editions file without an edition"):
         d.read_file_descriptor(file("e.proto", syntax="editions", package="p"))

@@ -4,8 +4,8 @@ import pytest
 
 from proto_recover.core import schema
 from proto_recover.core.errors import LimitError, ParseError
-from proto_recover.core.message import (Budget, Message, UnknownField, decode_message, store, unknown_field,
-                                        wire_type_ok)
+from proto_recover.core.message import (MAX_DEPTH, Budget, Message, UnknownField, decode_message, store,
+                                        unknown_field, wire_type_ok)
 from proto_recover.core.wire import (EGROUP, I32, I64, LEN, SGROUP, VARINT, encode_double, encode_tag, encode_varint,
                                      fixed32_field, fixed64_field, len_field, read_field, varint_field)
 
@@ -112,6 +112,7 @@ def test_store_replaces_a_scalar_and_appends_repeated():
 
 
 def test_depth_and_field_limits():
+    assert MAX_DEPTH <= 64  # the suite's recursion cap
     nested = len_field(1, "x")
     for _ in range(105):
         nested = len_field(3, len_field(1, "n") + nested)

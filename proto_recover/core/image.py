@@ -5,11 +5,37 @@ from __future__ import annotations
 import bisect
 import sys
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
-__all__ = ["MemoryImage", "Region", "SectionHint", "SymbolHint"]
+__all__ = ["SEARCH_WINDOW", "MemoryImage", "Region", "SectionHint", "SymbolHint", "find"]
 
 _INDEX_CHUNK = 1 << 18
+#: Start positions one C-level search covers at most (a search over a whole large region holds the GIL for
+#: about half a second per 32 MiB, which freezes the user interface).
+SEARCH_WINDOW = 1 << 20
+
+
+def find(data, needle: bytes, start: int = 0, end: Optional[int] = None, *,
+         tick: Optional[Callable[[], None]] = None) -> int:
+    """``data.find(needle, start, end)`` for ``start, end >= 0``, in windows of :data:`SEARCH_WINDOW` start positions.
+
+    Each window overlaps the next by ``len(needle) - 1`` bytes, so a match
+    that straddles a window edge is found and the answer is the same as one
+    search over the whole range.  ``tick`` is called between windows (a
+    cancellation poll that may raise).
+    """
+    stop = len(data) if end is None else min(end, len(data))
+    overlap = max(0, len(needle) - 1)
+    pos = start
+    while pos < stop:
+        limit = min(stop, pos + SEARCH_WINDOW)
+        hit = data.find(needle, pos, min(stop, limit + overlap))
+        if hit >= 0:
+            return hit
+        pos = limit
+        if tick is not None and pos < stop:
+            tick()
+    return -1
 
 
 @dataclass(frozen=True)
@@ -122,14 +148,14 @@ class MemoryImage:
         found = 0
         for region in (regions if regions is not None else self.regions):
             data = region.data
-            pos = data.find(needle)
+            pos = find(data, needle)
             while pos >= 0:
                 if (region.start + pos) % self.ptrsize == 0:
                     yield region.start + pos
                     found += 1
                     if found >= limit:
                         return
-                pos = data.find(needle, pos + 1)
+                pos = find(data, needle, pos + 1)
 
     def pointer_index(self, targets: Iterable[int], *, limit: int = 4096) -> Dict[int, List[int]]:
         """``target -> what find_pointers(target, limit=limit) lists``, for many targets in one pass over the image.

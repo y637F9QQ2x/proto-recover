@@ -396,6 +396,31 @@ def test_uninterpreted_options():
     assert sum("uninterpreted option" in w for w in rendered.warnings) == 3
 
 
+def uninterpreted_aggregate(name: str, value: str) -> bytes:
+    """FileOptions.uninterpreted_option ``name`` with the aggregate value ``value``."""
+    return len_field(999, len_field(2, len_field(1, name) + varint_field(2, 0)) + len_field(8, value))
+
+
+def test_aggregate_values_that_would_change_the_parse_are_not_printed():
+    # the text between "/*" and "*/" would become a comment for protoc; raw control characters reach the file
+    rendered = render(file("a.proto", syntax="proto2", options=uninterpreted_aggregate("a", "/* ")
+                           + uninterpreted_aggregate("b", "*/ x\r\x01")))
+    # no option statement carries the value; the explanatory comment may name the (validated) option
+    assert "option a =" not in rendered.text and "option b =" not in rendered.text
+    assert "// [proto-recover] uninterpreted option a has no printable value" in rendered.text
+    assert sum("has no printable value" in w for w in rendered.warnings) == 2
+    assert "/*" not in rendered.text and "*/" not in rendered.text
+    assert "\r" not in rendered.text and "\x01" not in rendered.text
+    for bad in ('x: "open', "x: 'open", "x: 1 //", "x { y: 1", "x: 1 }"):
+        rendered = render(file("a.proto", syntax="proto2", options=uninterpreted_aggregate("c", bad)))
+        assert "option c =" not in rendered.text and bad not in rendered.text, bad
+        assert "has no printable value" in rendered.warnings[0], bad
+    kept = render(file("a.proto", syntax="proto2", options=uninterpreted_aggregate("d", 'name: "http://x/*y"')
+                       + uninterpreted_aggregate("e", "s: 'it\\'s // fine'")))
+    assert 'option d = { name: "http://x/*y" };' in kept.text and not kept.warnings
+    assert "option e = { s: 'it\\'s // fine' };" in kept.text
+
+
 def test_enum_option_values_outside_the_enum():
     rendered = render(file("a.proto", syntax="proto2", options=varint_field(9, 7)))
     assert "option optimize_for =" not in rendered.text and "does not define" in rendered.warnings[0]

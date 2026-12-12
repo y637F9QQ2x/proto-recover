@@ -8,11 +8,16 @@ from .descriptor import edition_label, well_known
 from .locate import METHOD_LABELS
 from .recover import Recovery, RecoveredFile
 
-__all__ = ["COMMENT_PREFIX", "blob_comment", "export_json", "markdown_report", "md_escape", "metadata_summary",
-           "plaintext_report", "strip_comment"]
+__all__ = ["COMMENT_PREFIX", "METADATA_FORMAT", "METADATA_VERSION", "blob_comment", "export_json", "markdown_report",
+           "md_escape", "metadata_summary", "plain", "plaintext_report", "strip_comment"]
 
 COMMENT_PREFIX = "[proto-recover]"
 MAX_METADATA_FILES = 10000
+#: Longest name, package or label from the binary shown in a report row, a comment or the view metadata.
+MAX_SHOWN = 256
+#: What the summary stored in the view says it is (a reader treats another or an older value as absent).
+METADATA_FORMAT = "proto-recover-state"
+METADATA_VERSION = 1
 _MD_SPECIAL = "\\`*_[]<>|"
 
 
@@ -31,6 +36,21 @@ def md_escape(text: object) -> str:
 
 def _plain(text: object) -> str:
     return "".join(c if ord(c) >= 0x20 and ord(c) != 0x7F else f"\\x{ord(c):02x}" for c in str(text))
+
+
+def _cut(text: object, limit: int = MAX_SHOWN) -> str:
+    """``text`` cut to ``limit`` characters (``...`` marks a cut): names from the binary can be megabytes long."""
+    text = str(text)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def plain(text: object, limit: int = 1024) -> str:
+    """``text`` from the binary on one line (control characters escaped), cut to ``limit`` characters.
+
+    Symbol names and comment lines written to the view go through this, so
+    a name cannot start a new comment line or carry megabytes into the view.
+    """
+    return _cut(_plain(str(text)[:limit + 1]), limit)  # escaping only lengthens: the head is enough
 
 
 def _syntax(item: RecoveredFile) -> str:
@@ -59,9 +79,9 @@ def blob_comment(item: RecoveredFile) -> str:
         parts.append(f"{counts['services']} services ({counts['methods']} methods)")
     if counts["extensions"]:
         parts.append(f"{counts['extensions']} extensions")
-    package = f"package {item.package}, " if item.package else ""
+    package = f"package {_cut(item.package)}, " if item.package else ""
     where = " inside this compressed stream" if item.found.compressed else ""
-    return _plain(f"{COMMENT_PREFIX} protobuf descriptor of {item.name}{where} ({package}{_syntax(item)}): "
+    return _plain(f"{COMMENT_PREFIX} protobuf descriptor of {_cut(item.name)}{where} ({package}{_syntax(item)}): "
                   + ", ".join(parts))
 
 
@@ -77,11 +97,12 @@ def _code_rows(recovery: Recovery) -> List[str]:
     for item in recovery.files:
         for table in item.cpp_tables:
             confirmed = sum(1 for i in table.instances if i.rtti)
-            rows.append(f"C++ {table.symbol} at {table.table.address:#x} for {item.name}: {table.table.num_messages} "
-                        f"messages, {len(table.instances)} default instances named ({confirmed} confirmed by RTTI)")
+            rows.append(f"C++ {_cut(table.symbol)} at {table.table.address:#x} for {_cut(item.name)}: "
+                        f"{table.table.num_messages} messages, {len(table.instances)} default instances named "
+                        f"({confirmed} confirmed by RTTI)")
         if item.go_types is not None:
-            rows.append(f"Go {item.go_types_label} at {item.go_types.header:#x} (array {item.go_types.array:#x}) for "
-                        f"{item.name}: {len(item.go_types.entries)} types")
+            rows.append(f"Go {_cut(item.go_types_label)} at {item.go_types.header:#x} (array "
+                        f"{item.go_types.array:#x}) for {_cut(item.name)}: {len(item.go_types.entries)} types")
     return rows
 
 
@@ -103,9 +124,10 @@ def markdown_report(recovery: Recovery, title: str, name: str,
                   "|---|---|---|---|---|---|---|---|---|---|"]
         for item in recovery.files:
             c = item.counts
-            lines.append(f"| {md_escape(item.name)} | {md_escape(item.package)} | {md_escape(_syntax(item))} | "
-                         f"{md_escape(_where(item))} | {item.found.size} | {md_escape(_method(item))} | "
-                         f"{c['messages']} | {c['enums']} | {c['services']} | {c['methods']} |")
+            lines.append(f"| {md_escape(_cut(item.name))} | {md_escape(_cut(item.package))} | "
+                         f"{md_escape(_syntax(item))} | {md_escape(_where(item))} | {item.found.size} | "
+                         f"{md_escape(_method(item))} | {c['messages']} | {c['enums']} | {c['services']} | "
+                         f"{c['methods']} |")
         lines.append("")
     if applied:
         lines += ["## Changes to the view", "", "| Change | Count |", "|---|---|"]
@@ -119,11 +141,11 @@ def markdown_report(recovery: Recovery, title: str, name: str,
     missing = [(item.name, dep) for item in recovery.files for dep in item.missing]
     if missing:
         lines += ["## Imports that were not found", ""]
-        lines += [f"- {md_escape(name)} imports {md_escape(dep)}" for name, dep in missing] + [""]
+        lines += [f"- {md_escape(_cut(name))} imports {md_escape(_cut(dep))}" for name, dep in missing] + [""]
     aliases = [(item.name, path, alias) for item in recovery.files for path, alias in item.aliases]
     if aliases:
         lines += ["## Imports recovered under another name", ""]
-        lines += [f"- {md_escape(name)} imports {md_escape(path)}, registered as {md_escape(alias)}"
+        lines += [f"- {md_escape(_cut(name))} imports {md_escape(_cut(path))}, registered as {md_escape(_cut(alias))}"
                   for name, path, alias in aliases] + [""]
     if recovery.hints:
         lines += ["## Protobuf runtimes without descriptors", ""]
@@ -141,9 +163,9 @@ def plaintext_report(recovery: Recovery, title: str, name: str,
     lines = [_plain(title), "=" * min(len(title), 80), "", _plain(_summary_line(recovery, name)), ""]
     for item in recovery.files:
         c = item.counts
-        lines.append(f"{_plain(item.name)}  [{_plain(item.package) or '-'}, {_syntax(item)}]  {_where(item)}  "
-                     f"{item.found.size} bytes  {_method(item)}  {c['messages']} messages, {c['enums']} enums, "
-                     f"{c['services']} services, {c['methods']} methods")
+        lines.append(f"{_plain(_cut(item.name))}  [{_plain(_cut(item.package)) or '-'}, {_syntax(item)}]  "
+                     f"{_where(item)}  {item.found.size} bytes  {_method(item)}  {c['messages']} messages, "
+                     f"{c['enums']} enums, {c['services']} services, {c['methods']} methods")
     if applied:
         lines += ["", "Changes to the view:"] + [f"  {label}: {value}" for label, value in applied]
     if exported:
@@ -153,11 +175,13 @@ def plaintext_report(recovery: Recovery, title: str, name: str,
         lines += ["", "Generated code:"] + [f"  {_plain(row)}" for row in code]
     missing = [(item.name, dep) for item in recovery.files for dep in item.missing]
     if missing:
-        lines += ["", "Imports that were not found:"] + [f"  {_plain(n)} imports {_plain(d)}" for n, d in missing]
+        lines += ["", "Imports that were not found:"]
+        lines += [f"  {_plain(_cut(n))} imports {_plain(_cut(d))}" for n, d in missing]
     aliases = [(item.name, path, alias) for item in recovery.files for path, alias in item.aliases]
     if aliases:
         lines += ["", "Imports recovered under another name:"]
-        lines += [f"  {_plain(n)} imports {_plain(p)}, registered as {_plain(a)}" for n, p, a in aliases]
+        lines += [f"  {_plain(_cut(n))} imports {_plain(_cut(p))}, registered as {_plain(_cut(a))}"
+                  for n, p, a in aliases]
     if recovery.hints:
         lines += ["", "Protobuf runtimes without descriptors:"]
         lines += [f"  {h.runtime} ({_plain(', '.join(h.evidence))}): {h.explanation}" for h in recovery.hints]
@@ -216,13 +240,20 @@ def export_json(recovery: Recovery) -> Dict[str, Any]:
 
 
 def metadata_summary(recovery: Recovery) -> Dict[str, Any]:
-    """A compact summary for ``bv.store_metadata`` (strings, integers, lists and dicts only)."""
+    """A compact summary for ``bv.store_metadata`` (strings, integers, lists and dicts only).
+
+    ``format`` and ``version`` say what it is: a reader treats a missing,
+    older or unreadable value as absent.  Names are cut to
+    :data:`MAX_SHOWN` characters.
+    """
     entries = []
     for item in recovery.files[:MAX_METADATA_FILES]:
-        entries.append({"name": item.name, "package": item.package, "syntax": item.syntax, "flavor": item.flavor,
-                        "address": item.found.address, "size": item.found.size, "method": item.found.method,
-                        "label": item.label, "copies": len(item.copies)})
+        entries.append({"name": _cut(item.name), "package": _cut(item.package), "syntax": item.syntax,
+                        "flavor": item.flavor, "address": item.found.address, "size": item.found.size,
+                        "method": item.found.method, "label": _cut(item.label), "copies": len(item.copies)})
     return {
+        "format": METADATA_FORMAT,
+        "version": METADATA_VERSION,
         "files": len(recovery.files),
         "descriptors": entries,
         "cpp_tables": sum(len(f.cpp_tables) for f in recovery.files),

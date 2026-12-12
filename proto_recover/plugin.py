@@ -247,9 +247,10 @@ class _Task(bn.BackgroundTaskThread):
         if recovery is None:
             self._progress("Reading the view")
             image = adapter.image_from_view(self.bv)
-            recovery = analyze_image(image, adapter.section_hints(self.bv), adapter.symbol_hints(self.bv),
-                                     self.options.recover_options(), progress=self._progress,
-                                     should_cancel=self._cancelled, data_refs=adapter.data_refs(self.bv))
+            recovery = analyze_image(image, adapter.section_hints(self.bv),
+                                     adapter.symbol_hints(self.bv, self._cancelled), self.options.recover_options(),
+                                     progress=self._progress, should_cancel=self._cancelled,
+                                     data_refs=adapter.data_refs(self.bv))
             _cache(self.bv, self.options, recovery)
         for warning in recovery.warnings:
             adapter.log("warn", warning)
@@ -313,8 +314,10 @@ class RecoverTask(_Task):
         self.completed = True
 
     def _write(self, recovery: Recovery, directory: Path) -> List[str]:
+        reserved = (DESCRIPTOR_SET_NAME, JSON_NAME) if self.options.write_extras else ()
         plan = export_plan(recovery, short_names=self.options.short_type_names,
-                           include_well_known=self.options.export_well_known, source=_file_name(self.bv))
+                           include_well_known=self.options.export_well_known, source=_file_name(self.bv),
+                           reserved=reserved, should_cancel=self._cancelled)
         outputs: List[Tuple[str, bytes]] = [(item.path, item.text.encode("utf-8")) for item in plan]
         if self.options.write_extras:
             outputs.append((DESCRIPTOR_SET_NAME, descriptor_set(recovery)))
@@ -397,6 +400,8 @@ class DecodeTask(_Task):
                                adapter.data_refs(self.bv))
         apply = adapter.ApplyOptions(blobs=True, tables=self.options.label_tables)
         summary = adapter.apply_recovery(self.bv, recovery, apply, cancelled=self._cancelled, store=False)
+        if summary.cancelled or self._cancelled():
+            return
         plan = export_plan(recovery, short_names=self.options.short_type_names, include_well_known=True,
                            source=_file_name(self.bv))
         self.text = plan[0].text if plan else ""

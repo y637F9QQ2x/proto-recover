@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import struct
+import zlib
+
 import binaryninja as bn
 import pytest
 
 from proto_recover import bn_adapter as adapter
+from proto_recover.core import binfmt
 from proto_recover.core.errors import AnalysisCancelled
+from proto_recover.core.image import MemoryImage, Region
 from proto_recover.core.recover import RecoverOptions, analyze_image
+from proto_recover.core.wire import len_field
 
-from bnviews import view_from_fixture
-from protofixtures import expected
+from bnviews import view_from_fixture, view_from_image
+from protofixtures import blob_bytes, cpp_table_image, expected, field, file, message
 
 
 def recovery_of(view, **kwargs):
@@ -62,6 +68,20 @@ def test_image_from_view_reads_readable_segments():
     assert capped.regions == () and any("not searched" in t for _l, t, _g in bn.LOG)
 
 
+def test_unbacked_segment_ranges_get_capped_zero_fill(monkeypatch):
+    monkeypatch.setattr(binfmt, "MAX_FILL", 0x1000)
+    monkeypatch.setattr(binfmt, "MAX_TOTAL_FILL", 0x2800)
+    flags = bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable
+    # six 1 GiB segments (.bss style) whose file backs 0x10 bytes each
+    view = bn.BinaryView(b"\x01" * 0xC000, start=0,
+                         segments=[bn.Segment(index * 0x2000, 1 << 30, flags, data_length=0x10) for index in range(6)])
+    image = adapter.image_from_view(view)
+    assert [len(r.data) for r in image.regions] == [0x1010, 0x1010, 0x810, 0x10, 0x10, 0x10]
+    assert view.reads == [(index * 0x2000, 0x10) for index in range(6)]  # only the backed bytes are read
+    assert sum(len(r.data) - 0x10 for r in image.regions) <= binfmt.MAX_TOTAL_FILL
+    assert all(r.data[:0x10] == b"\x01" * 0x10 and not r.data[0x10:].strip(b"\x00") for r in image.regions)
+
+
 def test_section_and_symbol_hints():
     view = view_from_fixture("cpp36")
     sections = adapter.section_hints(view)
@@ -79,6 +99,9 @@ def test_section_and_symbol_hints():
             raise RuntimeError("nope")
 
     assert adapter.symbol_hints(NoSymbols()) == [] and adapter.symbol_hints(Broken()) == []
+    with pytest.raises(AnalysisCancelled):
+        adapter.symbol_hints(view, lambda: True)
+    assert adapter.symbol_hints(view, lambda: False) == symbols
 
 
 def test_data_refs():
@@ -113,10 +136,72 @@ def test_apply_labels_a_stripped_cpp_build(key):
             ns, _sep, simple = cls.rpartition("::")
             assert view.get_symbol_at(address).name == f"{ns}::_{simple}_default_instance_"
     assert summary.instances == sum(len(v["instances"]) for v in labels.values()) == summary.vtables
-    stored = view.query_metadata(adapter.METADATA_KEY)
+    stored = view.query_metadata("proto_recover.state")
+    assert adapter.METADATA_KEY == "proto_recover.state"
+    assert stored["format"] == "proto-recover-state" and stored["version"] == 1
     assert stored["files"] == len(recovery.files) and stored["cpp_tables"] == len(recovery.files)
     rows = dict(summary.rows())
     assert rows["Descriptor blobs typed"] == str(len(recovery.files)) and "C++ vtables named" in rows
+
+
+LEGACY = {"files": 2, "descriptors": [{"name": "a.proto", "address": 4096}], "cpp_tables": 1, "go_types": 0,
+          "hints": []}
+
+
+def test_a_summary_under_the_old_key_is_carried_over():
+    view = view_from_fixture("cpp36", symbols=False)
+    view.store_metadata(adapter.LEGACY_METADATA_KEY, LEGACY)
+    current = dict(LEGACY, format="proto-recover-state", version=1)
+    assert adapter.stored_state(view) == current  # reading converts it and changes nothing
+    assert view.query_metadata(adapter.LEGACY_METADATA_KEY) == LEGACY
+    assert adapter.migrate_state(view) and adapter.stored_state(view) == current
+    assert view.query_metadata(adapter.METADATA_KEY) == current
+    assert view.get_metadata(adapter.LEGACY_METADATA_KEY) is None
+    assert not adapter.migrate_state(view)  # once
+    view.store_metadata(adapter.LEGACY_METADATA_KEY, LEGACY)
+    assert adapter.migrate_state(view)  # a newer summary under the current key is kept; the old entry goes
+    assert view.query_metadata(adapter.METADATA_KEY) == current
+    assert view.get_metadata(adapter.LEGACY_METADATA_KEY) is None
+    view.store_metadata(adapter.LEGACY_METADATA_KEY, LEGACY)
+    recovery = recovery_of(view)
+    adapter.apply_recovery(view, recovery)  # labeling stores its own summary and leaves no old entry behind
+    assert view.get_metadata(adapter.LEGACY_METADATA_KEY) is None
+    assert adapter.stored_state(view)["files"] == len(recovery.files) == 9
+    assert any("moved the summary" in t for _l, t, _g in bn.LOG)
+
+
+def test_stored_summaries_that_are_missing_corrupt_or_newer_are_absent(monkeypatch):
+    view = bn.BinaryView(b"\x00" * 16)
+    assert adapter.stored_state(view) is None and not adapter.migrate_state(view)
+    for value in ("text", [1, 2], {"format": "other", "version": 1},
+                  {"format": "proto-recover-state", "version": 2}, {"format": "proto-recover-state", "version": True},
+                  {"format": "proto-recover-state"}):
+        view.store_metadata(adapter.METADATA_KEY, value)
+        assert adapter.stored_state(view) is None, value
+    view.remove_metadata(adapter.METADATA_KEY)
+    for value in (["not", "ours"], {"files": "2", "descriptors": []}, {"files": True, "descriptors": []},
+                  {"files": 2}, dict(LEGACY, version=1)):
+        view.store_metadata(adapter.LEGACY_METADATA_KEY, value)
+        assert adapter.stored_state(view) is None and not adapter.migrate_state(view), value
+        assert view.query_metadata(adapter.LEGACY_METADATA_KEY) == value  # an entry the plugin did not write stays
+    view.store_metadata(adapter.LEGACY_METADATA_KEY, LEGACY)
+    view.store_metadata(adapter.METADATA_KEY, {"format": "proto-recover-state", "version": 2})
+    assert adapter.stored_state(view) is None  # a newer summary is not mistaken for the old one
+
+    class NoMetadata:
+        pass
+
+    class Broken:
+        def query_metadata(self, key):
+            raise RuntimeError("no metadata here")
+
+    assert adapter.stored_state(NoMetadata()) is None and adapter.stored_state(Broken()) is None
+    assert not adapter.migrate_state(Broken())
+    failing = bn.BinaryView(b"\x00" * 16)
+    failing.store_metadata(adapter.LEGACY_METADATA_KEY, LEGACY)
+    monkeypatch.setattr(failing, "remove_metadata", lambda key: 1 / 0)
+    assert not adapter.migrate_state(failing)
+    assert any("could not move the stored summary" in t for level, t, _g in bn.LOG if level == "debug")
 
 
 def test_vtable_symbols_sit_at_the_vtable_start():
@@ -234,6 +319,74 @@ def test_apply_options_and_rows():
     assert summary.blobs_typed == 0 and summary.tables
     rows = dict(summary.rows(adapter.ApplyOptions(blobs=False, tables=False)))
     assert "Descriptor blobs typed" not in rows and "C++ descriptor tables typed" not in rows
+
+
+def test_tables_that_share_instances_name_each_instance_once():
+    count, tables = 2000, 64
+    blob = file("t.proto", package="p", syntax="proto3", messages=[message(f"M{i}") for i in range(count)])
+    view = view_from_image(cpp_table_image(blob, "t.proto", count, tables=tables))
+    recovery = recovery_of(view)
+    assert len(recovery.files[0].cpp_tables) == tables
+    summary = adapter.apply_recovery(view, recovery)
+    assert summary.errors == 0 and summary.tables == tables and summary.instances == count  # not tables * count
+    defined = [s.name for s in view.get_symbols() if s.name.endswith("_default_instance_")]
+    assert len(defined) == len(set(defined)) == count
+
+
+def go_view_with_control_characters():
+    """A Go-flavored view whose descriptor carries newlines in a nested name, a type name and go_package."""
+    blob = file("a.proto", package="p", syntax="proto3", options=len_field(11, "ex.com/p\nx"),
+                messages=[message("M", [field("d", 1, 11, 1, ".q.D\nE")], nested=[message("A\nB")])])
+    rodata = bytearray(0x40)
+    rodata[23] = 22  # a Go type descriptor of kind pointer, as *Message types have
+    rodata += b"\xff Go buildinf:" + bytes(8) + blob + bytes(8)
+    data = bytearray(0x100)
+    struct.pack_into("<QQQ", data, 0x10, 0x4100, 3, 3)  # the goTypes slice: p.M, p.M.A\nB and q.D\nE
+    data += struct.pack("<QQ", 0x1000, 0) * 3
+    return view_from_image(MemoryImage([Region(0x1000, bytes(rodata), ".rodata"),
+                                        Region(0x4000, bytes(data), ".data", writable=True)]))
+
+
+def cpp_view_with_control_characters():
+    blob = file("c.proto", package="p", syntax="proto3", messages=[message("M", nested=[message("A\nB")])])
+    return view_from_image(cpp_table_image(blob, "c.proto", 2))
+
+
+def printable(text: str) -> bool:
+    return all(0x20 <= ord(c) != 0x7F for c in text)
+
+
+@pytest.mark.parametrize("make", [go_view_with_control_characters, cpp_view_with_control_characters])
+def test_names_from_the_binary_reach_the_view_escaped(make):
+    view = make()
+    recovery = recovery_of(view)
+    [item] = recovery.files
+    assert item.go_types is not None or item.cpp_tables[0].instances
+    summary = adapter.apply_recovery(view, recovery)
+    assert summary.errors == 0
+    names = [s.name for s in view.get_symbols()]
+    assert names and all(printable(n) for n in names) and any("\\x0a" in n for n in names)
+    for text in view.comments.values():
+        assert all(line.startswith("[proto-recover]") and printable(line) for line in text.split("\n")), text
+    assert any("\\x0a" in text for text in view.comments.values())
+    assert adapter.remove_comments(view) > 0 and not any(view.comments.values())
+
+
+def test_descriptors_in_one_stream_keep_all_their_comment_lines():
+    stream = zlib.compress(blob_bytes("fixtures/p3.proto") + b"\x00" + blob_bytes("ten1.proto") + b"\x00", 9)
+    view = bn.BinaryView(b"\x00" * 16 + stream + b"\x00" * 16, start=0x1000)
+    address = 0x1010
+    view.set_comment_at(address, "mine")
+    recovery = recovery_of(view)
+    assert [f.found.address for f in recovery.files] == [address, address]
+    adapter.apply_recovery(view, recovery)
+    lines = view.get_comment_at(address).split("\n")
+    assert lines[0] == "mine" and len(lines) == 3
+    assert [line.split(" inside this", 1)[0] for line in lines[1:]] == [
+        "[proto-recover] protobuf descriptor of fixtures/p3.proto", "[proto-recover] protobuf descriptor of ten1.proto"]
+    first = view.get_comment_at(address)
+    adapter.apply_recovery(view, recovery)
+    assert view.get_comment_at(address) == first  # a second run leaves the same lines
 
 
 def test_merge_and_remove_comments():

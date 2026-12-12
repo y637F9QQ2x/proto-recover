@@ -4,24 +4,30 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import binaryninja as bn
 
+from .core import binfmt
 from .core.errors import AnalysisCancelled
 from .core.image import MemoryImage, Region, SectionHint, SymbolHint
 from .core.locate import symbol_kind
 from .core.recover import Recovery, RecoveredFile
-from .core.report import COMMENT_PREFIX, blob_comment, metadata_summary, strip_comment
+from .core.report import (COMMENT_PREFIX, METADATA_FORMAT, METADATA_VERSION, blob_comment, metadata_summary, plain,
+                          strip_comment)
 
 __all__ = [
-    "LOGGER_NAME", "METADATA_KEY", "TYPE_SOURCE", "ApplyOptions", "ApplySummary", "apply_recovery", "data_refs",
-    "image_from_view", "log", "merge_comment", "remove_comments", "section_hints", "show_message", "show_report",
-    "symbol_hints", "ui_enabled", "view_arch",
+    "LEGACY_METADATA_KEY", "LOGGER_NAME", "METADATA_KEY", "TYPE_SOURCE", "ApplyOptions", "ApplySummary",
+    "apply_recovery", "data_refs", "image_from_view", "log", "merge_comment", "migrate_state", "remove_comments",
+    "section_hints", "show_message", "show_report", "stored_state", "symbol_hints", "ui_enabled", "view_arch",
 ]
 
 LOGGER_NAME = "Protobuf Descriptor Recovery"
-METADATA_KEY = "proto_recover"
+#: Where the versioned summary of the last labeling run is stored (``bv.query_metadata``).
+METADATA_KEY = "proto_recover.state"
+#: Where earlier builds stored that summary, without a format or version; it is carried over to
+#: :data:`METADATA_KEY` (see :func:`migrate_state`).
+LEGACY_METADATA_KEY = "proto_recover"
 #: Hard cap on the bytes read from a view into the memory image.
 MAX_IMAGE_BYTES = 1 << 31
 MAX_DATA_REFS = 256
@@ -103,24 +109,38 @@ def view_arch(bv) -> Tuple[int, bool]:
 
 
 def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
-    """Every readable segment of ``bv`` (the whole view when it has none) as a :class:`MemoryImage`."""
+    """Every readable segment of ``bv`` (the whole view when it has none) as a :class:`MemoryImage`.
+
+    Only the part of a segment the file backs is read; the rest (``.bss``)
+    becomes zeros, capped as the file loader caps them
+    (:data:`~.core.binfmt.MAX_FILL` per segment, :data:`~.core.binfmt.MAX_TOTAL_FILL`
+    in all), so a tiny file that reserves gigabytes does not make the
+    analysis allocate and search them.
+    """
     ptrsize, big_endian = view_arch(bv)
     regions: List[Region] = []
     total = 0
-    spans = [(s.start, s.end, bool(getattr(s, "readable", True)), bool(getattr(s, "writable", False)),
-              bool(getattr(s, "executable", False))) for s in (getattr(bv, "segments", None) or [])]
+    fill_left = binfmt.MAX_TOTAL_FILL
+    spans = [(s.start, s.end, getattr(s, "data_length", s.end - s.start), bool(getattr(s, "readable", True)),
+              bool(getattr(s, "writable", False)), bool(getattr(s, "executable", False)))
+             for s in (getattr(bv, "segments", None) or [])]
     if not spans:
-        spans = [(bv.start, bv.end, True, True, False)]
-    for start, end, readable, writable, executable in spans:
+        spans = [(bv.start, bv.end, bv.end - bv.start, True, True, False)]
+    for start, end, data_length, readable, writable, executable in spans:
         length = end - start
         if length <= 0 or not readable:
             continue
-        if total + length > max_bytes:
+        backed = max(0, min(length, int(data_length)))
+        fill = min(length - backed, binfmt.MAX_FILL, fill_left)
+        if total + backed + fill > max_bytes:
             log("warn", f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched")
             continue
-        data = bv.read(start, length) or b""
-        total += len(data)
-        regions.append(Region(start, bytes(data), "", readable, writable, executable))
+        data = bytes(bv.read(start, backed) or b"") if backed else b""
+        if len(data) < backed:
+            fill = 0  # the view could not read all of the backed bytes: zeros would stand where data is
+        fill_left -= fill
+        total += len(data) + fill
+        regions.append(Region(start, data + bytes(fill), "", readable, writable, executable))
     return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian)
 
 
@@ -129,8 +149,11 @@ def section_hints(bv) -> List[SectionHint]:
             for name, section in sorted((getattr(bv, "sections", None) or {}).items())]
 
 
-def symbol_hints(bv) -> List[SymbolHint]:
-    """Symbols that name descriptor data (``descriptor_table_protodef_*``, ``*_rawDesc``, ``fileDescriptor_*``)."""
+def symbol_hints(bv, cancelled: Cancelled = None) -> List[SymbolHint]:
+    """Symbols that name descriptor data (``descriptor_table_protodef_*``, ``*_rawDesc``, ``fileDescriptor_*``).
+
+    ``cancelled`` is asked every 4096 symbols (a large program has millions).
+    """
     getter = getattr(bv, "get_symbols", None)
     if not callable(getter):
         return []
@@ -140,7 +163,9 @@ def symbol_hints(bv) -> List[SymbolHint]:
     except Exception as exc:  # an API difference must not break the analysis
         log("debug", f"could not list symbols: {exc}")
         return []
-    for symbol in symbols or ():
+    for index, symbol in enumerate(symbols or ()):
+        if index % 4096 == 0 and cancelled is not None and cancelled():
+            raise AnalysisCancelled("cancelled while listing symbols")
         name = str(getattr(symbol, "raw_name", None) or getattr(symbol, "name", ""))
         if symbol_kind(name) is not None:
             hints.append(SymbolHint(name, int(symbol.address)))
@@ -252,6 +277,13 @@ class _Writer:
         self.summary = summary
         self.cancelled = cancelled
         self.named: Dict[str, object] = {}
+        #: Per address commented in this run: the comment text without [proto-recover] lines, and the lines
+        #: this run wrote there (descriptors inside one compressed stream share the stream's address).
+        self._comment_base: Dict[int, str] = {}
+        self._comment_lines: Dict[int, List[str]] = {}
+        #: Default instances and vtables labeled in this run (tables can list the same instances).
+        self.instances_done: Set[int] = set()
+        self.vtables_done: Set[int] = set()
 
     def check(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -265,6 +297,7 @@ class _Writer:
             log("warn", f"more errors follow; only the first {MAX_LOGGED_ERRORS} are logged")
 
     def symbol(self, address: int, name: str) -> None:
+        name = plain(name)  # names come from the binary: no control characters, no megabytes
         try:
             existing = self.bv.get_symbol_at(address)
             if existing is not None:
@@ -277,9 +310,18 @@ class _Writer:
             self.error(f"could not name {address:#x} {name!r}: {exc}")
 
     def comment(self, address: int, line: str) -> None:
+        """Add ``line`` to the [proto-recover] lines this run writes at ``address`` (earlier runs' lines go)."""
+        line = plain(line)  # one line: a newline from the binary would start a line Remove Comments keeps
         try:
             existing = self.bv.get_comment_at(address) or ""
-            merged = merge_comment(existing, line)
+            if address not in self._comment_lines:
+                self._comment_base[address] = strip_comment(existing)
+                self._comment_lines[address] = []
+            lines = self._comment_lines[address]
+            if line not in lines:
+                lines.append(line)
+            base = self._comment_base[address]
+            merged = "\n".join(([base] if base else []) + lines)
             if merged != existing:
                 self.bv.set_comment_at(address, merged)
                 self.summary.comments += 1
@@ -341,13 +383,17 @@ def _apply_tables(writer: _Writer, item: RecoveredFile, ptrsize: int) -> None:
         writer.comment(table.table.address, f"{COMMENT_PREFIX} DescriptorTable of {item.name} "
                                             f"({table.table.num_messages} messages)")
         for instance in table.instances:
+            if instance.address in writer.instances_done:  # another table lists the same instance
+                continue
+            writer.instances_done.add(instance.address)
             ns, _sep, cls = instance.cpp_class.rpartition("::")
             name = f"{ns}::_{cls}_default_instance_" if ns else f"_{cls}_default_instance_"
             writer.symbol(instance.address, name)
             writer.comment(instance.address, f"{COMMENT_PREFIX} default instance of {instance.message} "
                                              f"(C++ {instance.cpp_class})")
             writer.summary.instances += 1
-            if instance.rtti and instance.vtable is not None:
+            if instance.rtti and instance.vtable is not None and instance.vtable not in writer.vtables_done:
+                writer.vtables_done.add(instance.vtable)
                 writer.symbol(instance.vtable - 2 * ptrsize, f"vtable for {instance.cpp_class}")
                 writer.summary.vtables += 1
     match = item.go_types
@@ -365,6 +411,75 @@ def _apply_tables(writer: _Writer, item: RecoveredFile, ptrsize: int) -> None:
                                                              f"({entry.kind})")
 
 
+# --------------------------------------------------------------------------- stored summary (view metadata)
+
+
+def _query_metadata(bv, key: str) -> Any:
+    """``bv.query_metadata(key)``, or ``None`` when the view has no such entry or cannot say."""
+    getter = getattr(bv, "query_metadata", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter(key)
+    except Exception:  # KeyError when the entry is absent; any other failure counts as absent too
+        return None
+
+
+def _current_state(value: Any) -> bool:
+    """Whether ``value`` is a summary this version can read (its format, version 1 to the current one)."""
+    if not isinstance(value, dict) or value.get("format") != METADATA_FORMAT:
+        return False
+    version = value.get("version")
+    return isinstance(version, int) and not isinstance(version, bool) and 1 <= version <= METADATA_VERSION
+
+
+def _legacy_state(value: Any) -> Optional[Dict[str, Any]]:
+    """An entry of :data:`LEGACY_METADATA_KEY` as a current summary (``None`` if it is not one the plugin wrote)."""
+    if not isinstance(value, dict) or "format" in value or "version" in value:
+        return None
+    files = value.get("files")
+    if not isinstance(files, int) or isinstance(files, bool) or not isinstance(value.get("descriptors"), list):
+        return None
+    return {"format": METADATA_FORMAT, "version": METADATA_VERSION, **value}
+
+
+def stored_state(bv) -> Optional[Dict[str, Any]]:
+    """The summary the last labeling run stored, or ``None`` (nothing stored, unreadable, or a newer format).
+
+    A summary that earlier builds stored under :data:`LEGACY_METADATA_KEY` is
+    returned in the current form when :data:`METADATA_KEY` holds nothing; the
+    view is not changed (:func:`migrate_state` moves it).
+    """
+    value = _query_metadata(bv, METADATA_KEY)
+    if _current_state(value):
+        return value
+    if value is None:
+        return _legacy_state(_query_metadata(bv, LEGACY_METADATA_KEY))
+    return None
+
+
+def migrate_state(bv) -> bool:
+    """Carry a summary stored under :data:`LEGACY_METADATA_KEY` over to :data:`METADATA_KEY`, then drop the old entry.
+
+    An entry already under the current key is newer and is kept as it is; a
+    legacy entry that does not look like one the plugin wrote is left alone.
+    Returns whether an entry was carried over or dropped.  Failures are
+    logged, never raised: the summary is a convenience for scripts.
+    """
+    legacy = _legacy_state(_query_metadata(bv, LEGACY_METADATA_KEY))
+    if legacy is None:
+        return False
+    try:
+        if _query_metadata(bv, METADATA_KEY) is None:
+            bv.store_metadata(METADATA_KEY, legacy)
+        bv.remove_metadata(LEGACY_METADATA_KEY)
+    except Exception as exc:
+        log("debug", f"could not move the stored summary to {METADATA_KEY}: {exc}")
+        return False
+    log("info", f"moved the summary stored under {LEGACY_METADATA_KEY!r} to {METADATA_KEY!r}")
+    return True
+
+
 def apply_recovery(bv, recovery: Recovery, options: ApplyOptions = ApplyOptions(), *, progress: Progress = None,
                    cancelled: Cancelled = None, store: bool = True) -> ApplySummary:
     """Type, name and comment the descriptors (and their tables) in one undo step.
@@ -373,7 +488,8 @@ def apply_recovery(bv, recovery: Recovery, options: ApplyOptions = ApplyOptions(
     user typed differently is left alone and only ``[proto-recover]``
     comment lines are replaced.  Cancelling reverts every change of the run
     where the API allows.  ``store`` keeps a summary of ``recovery`` in the
-    view's metadata (off for a single descriptor decoded by hand).
+    view's metadata (off for a single descriptor decoded by hand), after
+    carrying a summary of an earlier build over (:func:`migrate_state`).
     """
     summary = ApplySummary()
     writer = _Writer(bv, summary, cancelled)
@@ -400,6 +516,7 @@ def apply_recovery(bv, recovery: Recovery, options: ApplyOptions = ApplyOptions(
             "cancelled while labeling; the changes made so far are kept (use Undo to revert them)")
         return summary
     if store:
+        migrate_state(bv)
         try:
             bv.store_metadata(METADATA_KEY, metadata_summary(recovery))
         except Exception as exc:
