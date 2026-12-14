@@ -397,7 +397,7 @@ class DecodeTask(_Task):
         cached = cached_recovery(self.bv, self.options)
         others = [f.file for f in cached.files] if cached is not None else []
         recovery = recover_one(image, found, adapter.section_hints(self.bv), others, self.options.recover_options(),
-                               adapter.data_refs(self.bv))
+                               adapter.data_refs(self.bv), should_cancel=self._cancelled)
         apply = adapter.ApplyOptions(blobs=True, tables=self.options.label_tables)
         summary = adapter.apply_recovery(self.bv, recovery, apply, cancelled=self._cancelled, store=False)
         if summary.cancelled or self._cancelled():

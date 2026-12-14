@@ -32,6 +32,11 @@ LEGACY_METADATA_KEY = "proto_recover"
 MAX_IMAGE_BYTES = 1 << 31
 MAX_DATA_REFS = 256
 MAX_LOGGED_ERRORS = 20
+#: Most [proto-recover] lines one labeling run writes at one address (every descriptor inside one compressed
+#: stream is commented at the stream's address); the rest are counted in one closing line.
+MAX_COMMENT_LINES = 32
+#: Addresses whose comments are written between two cancellation polls.
+_FLUSH_POLL = 1024
 TABLE_TYPE = "protobuf_DescriptorTable"
 EFACE_TYPE = "go_eface"
 #: The members every protobuf C++ DescriptorTable has had since 3.12 (later members differ by version),
@@ -269,6 +274,26 @@ def merge_comment(existing: Optional[str], line: str) -> str:
     return f"{kept}\n{line}" if kept else line
 
 
+class _Comment:
+    """What one labeling run writes at one address: the comment found there and the lines to add."""
+
+    __slots__ = ("existing", "base", "lines", "seen", "more")
+
+    def __init__(self, existing: str) -> None:
+        self.existing = existing
+        self.base = strip_comment(existing)  # the comment without earlier [proto-recover] lines
+        self.lines: List[str] = []
+        self.seen: Set[str] = set()
+        self.more = 0  # distinct lines past MAX_COMMENT_LINES
+
+    def text(self) -> str:
+        lines = list(self.lines)
+        if self.more:
+            lines.append(plain(f"{COMMENT_PREFIX} and {self.more} more descriptors or entries at this address "
+                               "(see the report)"))
+        return "\n".join(([self.base] if self.base else []) + lines)
+
+
 class _Writer:
     """Applies labels and counts what happened; one failing label never stops the others."""
 
@@ -277,10 +302,9 @@ class _Writer:
         self.summary = summary
         self.cancelled = cancelled
         self.named: Dict[str, object] = {}
-        #: Per address commented in this run: the comment text without [proto-recover] lines, and the lines
-        #: this run wrote there (descriptors inside one compressed stream share the stream's address).
-        self._comment_base: Dict[int, str] = {}
-        self._comment_lines: Dict[int, List[str]] = {}
+        #: Per address commented in this run, what is written there once labeling is done (descriptors
+        #: inside one compressed stream share the stream's address, so lines are collected, not rewritten).
+        self._comments: Dict[int, _Comment] = {}
         #: Default instances and vtables labeled in this run (tables can list the same instances).
         self.instances_done: Set[int] = set()
         self.vtables_done: Set[int] = set()
@@ -310,23 +334,42 @@ class _Writer:
             self.error(f"could not name {address:#x} {name!r}: {exc}")
 
     def comment(self, address: int, line: str) -> None:
-        """Add ``line`` to the [proto-recover] lines this run writes at ``address`` (earlier runs' lines go)."""
+        """Add ``line`` to the [proto-recover] lines this run writes at ``address`` (earlier runs' lines go).
+
+        The comment is read once per address and written by :meth:`flush_comments`;
+        past :data:`MAX_COMMENT_LINES` lines at one address the others are counted.
+        """
         line = plain(line)  # one line: a newline from the binary would start a line Remove Comments keeps
-        try:
-            existing = self.bv.get_comment_at(address) or ""
-            if address not in self._comment_lines:
-                self._comment_base[address] = strip_comment(existing)
-                self._comment_lines[address] = []
-            lines = self._comment_lines[address]
-            if line not in lines:
-                lines.append(line)
-            base = self._comment_base[address]
-            merged = "\n".join(([base] if base else []) + lines)
-            if merged != existing:
+        record = self._comments.get(address)
+        if record is None:
+            try:
+                existing = self.bv.get_comment_at(address) or ""
+            except Exception as exc:
+                self.error(f"could not comment {address:#x}: {exc}")
+                return
+            record = self._comments[address] = _Comment(existing)
+        if line in record.seen:
+            return
+        record.seen.add(line)
+        if len(record.lines) < MAX_COMMENT_LINES:
+            record.lines.append(line)
+        else:
+            record.more += 1
+
+    def flush_comments(self) -> None:
+        """Write the comments collected by :meth:`comment`: each address once, and only where the text changes."""
+        for index, (address, record) in enumerate(self._comments.items()):
+            if index % _FLUSH_POLL == 0:
+                self.check()
+            merged = record.text()
+            if merged == record.existing:
+                continue
+            try:
                 self.bv.set_comment_at(address, merged)
                 self.summary.comments += 1
-        except Exception as exc:
-            self.error(f"could not comment {address:#x}: {exc}")
+            except Exception as exc:
+                self.error(f"could not comment {address:#x}: {exc}")
+        self._comments = {}
 
     def data_var(self, address: int, type_obj, what: str) -> bool:
         if type_obj is None:
@@ -507,6 +550,7 @@ def apply_recovery(bv, recovery: Recovery, options: ApplyOptions = ApplyOptions(
                         _apply_blob(writer, item)
                     if options.tables:
                         _apply_tables(writer, item, ptrsize)
+                writer.flush_comments()  # in the same undo step: cancelling here reverts the run too
             except AnalysisCancelled:
                 summary.cancelled = True
                 raise

@@ -23,7 +23,7 @@ from types import MappingProxyType
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import schema
-from .descriptor import default_json_name, edition_label, file_syntax, is_identifier, is_map_entry
+from .descriptor import MAX_NAME, default_json_name, edition_label, file_syntax, is_identifier, is_map_entry
 from .errors import ParseError
 from .message import Message, UnknownField, decode_message
 from .registry import ENUM, MESSAGE, Registry
@@ -61,7 +61,10 @@ _I64_TYPES = frozenset({T_DOUBLE, T_FIXED64, T_SFIXED64})
 _INTEGER_TYPES = frozenset({T_INT64, T_UINT64, T_INT32, T_FIXED64, T_FIXED32, T_UINT32, T_SFIXED32, T_SFIXED64,
                             T_SINT32, T_SINT64})
 _INT_RE = re.compile(r"-?(?:0|[1-9][0-9]*)\Z")
-_FLOAT_RE = re.compile(r"-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+#: Unambiguous (one way to match each digit), so a long run of digits that fails at its end costs linear time.
+_FLOAT_RE = re.compile(r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+#: Most characters of an unwritable default value quoted in a note (defaults come from the binary).
+_MAX_NOTED_DEFAULT = 64
 _DOTTED_RE = re.compile(r"\.?[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _MAX_AGGREGATE_DEPTH = 32
 #: Shortest name tails tried for a short type reference before the fully-qualified name is written.
@@ -91,6 +94,13 @@ def render_file(file: Message, registry: Optional[Registry] = None,
 
 def _join(scope: str, name: str) -> str:
     return f"{scope}.{name}" if scope else name
+
+
+def _noted_default(value: object) -> str:
+    """``repr`` of a default value for a note, cut short when long (a crafted default can be megabytes)."""
+    if isinstance(value, str) and len(value) > _MAX_NOTED_DEFAULT:
+        return f"{value[:_MAX_NOTED_DEFAULT]!r}... ({len(value)} characters)"
+    return repr(value)
 
 
 def _grouped(unknown: Sequence[UnknownField]) -> List[Tuple[int, List[UnknownField]]]:
@@ -746,6 +756,8 @@ class _Printer:
         if ftype == T_BYTES:
             data = c_unescape(raw)
             return quote(data) if data is not None else None
+        if len(raw) > MAX_NAME:  # protoc writes numbers in at most 24 characters and enum values are names
+            return None
         if ftype == T_BOOL:
             return raw if raw in ("true", "false") else None
         if ftype in (T_FLOAT, T_DOUBLE):
@@ -765,7 +777,8 @@ class _Printer:
             if self.syntax == "proto3":
                 problems.append(f"the default value of {name!r} was dropped: proto3 does not allow defaults")
             elif text is None:
-                problems.append(f"the default value {field.get('default_value')!r} of {name!r} cannot be written")
+                problems.append(f"the default value {_noted_default(field.get('default_value'))} of {name!r} "
+                                "cannot be written")
             else:
                 entries.append(("default", text))
         json_name = field.get("json_name")

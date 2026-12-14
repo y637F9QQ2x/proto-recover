@@ -389,6 +389,71 @@ def test_descriptors_in_one_stream_keep_all_their_comment_lines():
     assert view.get_comment_at(address) == first  # a second run leaves the same lines
 
 
+def test_many_descriptors_in_one_stream_write_one_bounded_comment(monkeypatch):
+    count = 5000
+    blobs = b"".join(file(f"f{i}.proto", package="p", syntax="proto3", messages=[message("M")]) + b"\x00"
+                     for i in range(count))
+    view = bn.BinaryView(b"\x00" * 16 + zlib.compress(blobs, 9) + b"\x00" * 16, start=0x1000)
+    address = 0x1010
+    view.set_comment_at(address, "mine")
+    recovery = recovery_of(view)
+    assert len(recovery.files) == count and {f.found.address for f in recovery.files} == {address}
+    gets: list = []
+    sets: list = []
+    real_get, real_set = view.get_comment_at, view.set_comment_at
+    monkeypatch.setattr(view, "get_comment_at", lambda addr: gets.append(addr) or real_get(addr))
+    monkeypatch.setattr(view, "set_comment_at",
+                        lambda addr, text: sets.append((addr, len(text))) or real_set(addr, text))
+    summary = adapter.apply_recovery(view, recovery)
+    # one read and one write of about 32 lines, not count writes of up to count lines each
+    assert gets == [address] and [a for a, _n in sets] == [address]
+    assert sum(n for _a, n in sets) <= (adapter.MAX_COMMENT_LINES + 2) * 1100
+    assert summary.comments == 1 and summary.errors == 0
+    text = real_get(address)
+    lines = text.split("\n")
+    assert lines[0] == "mine" and len(lines) == adapter.MAX_COMMENT_LINES + 2
+    assert [line.split(" inside this", 1)[0] for line in lines[1:-1]] == [
+        f"[proto-recover] protobuf descriptor of {item.name}" for item in recovery.files[:adapter.MAX_COMMENT_LINES]]
+    assert lines[-1] == (f"[proto-recover] and {count - adapter.MAX_COMMENT_LINES} more descriptors or entries at "
+                         "this address (see the report)")
+    again = adapter.apply_recovery(view, recovery)
+    assert again.comments == 0 and real_get(address) == text and len(sets) == 1  # a second run changes nothing
+    monkeypatch.undo()
+    assert adapter.remove_comments(view) == 1 and view.get_comment_at(address) == "mine"
+
+
+def test_cancelling_while_comments_are_written_reverts_them(monkeypatch):
+    count = 1500  # more addresses than one poll of the comment writing covers
+    blob = file("t.proto", package="p", syntax="proto3", messages=[message(f"M{i}") for i in range(count)])
+    view = view_from_image(cpp_table_image(blob, "t.proto", count))
+    recovery = recovery_of(view)
+    written: list = []
+    real = view.set_comment_at
+    monkeypatch.setattr(view, "set_comment_at", lambda addr, text: written.append(addr) or real(addr, text))
+    summary = adapter.apply_recovery(view, recovery, cancelled=lambda: bool(written))
+    assert summary.cancelled and summary.reverted
+    assert len(written) == 1024  # labeling finished, then the poll after the first 1024 comments stopped it
+    assert not any("[proto-recover]" in text for text in view.comments.values())
+    assert view.get_symbol_at(recovery.files[0].found.address) is None
+    with pytest.raises(KeyError):
+        view.query_metadata(adapter.METADATA_KEY)
+    done = adapter.apply_recovery(view, recovery)
+    assert done.comments == count + 2 and done.instances == count  # the blob, the table and every instance
+
+
+def test_comment_read_failures_are_reported_per_label(monkeypatch):
+    view = view_from_fixture("cpp36", symbols=False)
+    recovery = recovery_of(view)
+
+    def fail(addr):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(view, "get_comment_at", fail)
+    summary = adapter.apply_recovery(view, recovery)
+    assert summary.comments == 0 and summary.errors > 0 and not view.comments
+    assert any("could not comment" in t and "unreadable" in t for _l, t, _g in bn.LOG)
+
+
 def test_merge_and_remove_comments():
     assert adapter.merge_comment("user\n[proto-recover] old", "[proto-recover] new") == "user\n[proto-recover] new"
     assert adapter.merge_comment(None, "[proto-recover] x") == "[proto-recover] x"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import zlib
 
@@ -7,10 +8,11 @@ import binaryninja as bn
 import pytest
 
 from proto_recover import plugin
+from proto_recover.core import errors, golang
 from proto_recover.core.descriptor import parse_descriptor_set
 
-from bnviews import view_from_fixture
-from protofixtures import blob_bytes, expected, file, golden
+from bnviews import view_from_fixture, view_from_image
+from protofixtures import GO_TRAP_BLOB, blob_bytes, expected, file, go_types_trap, golden
 
 
 @pytest.fixture(autouse=True)
@@ -226,6 +228,21 @@ def test_decode_here_cancelled_while_labeling_shows_nothing(monkeypatch):
     monkeypatch.setattr(plugin.DecodeTask, "_cancelled", lambda self: True)
     task = plugin.decode_here(view, expected("cpp36")["files"]["fixtures/p3.proto"]["address"])
     assert not task.completed and task.text == "" and not bn.REPORTS
+
+
+def test_decode_here_can_be_cancelled_during_the_go_types_search(monkeypatch):
+    view = view_from_image(go_types_trap(3000, 3000))
+    monkeypatch.setattr(golang, "cancel_poll", functools.partial(errors.cancel_poll, interval=0))
+    checked = []
+    real = golang._check
+    monkeypatch.setattr(golang, "_check", lambda *args: checked.append(args[1]) or real(*args))
+    monkeypatch.setattr(plugin.DecodeTask, "_cancelled", lambda self: bool(checked))
+    labeled = []
+    monkeypatch.setattr(plugin.adapter, "apply_recovery", lambda *args, **kwargs: labeled.append(args))
+    task = plugin.decode_here(view, GO_TRAP_BLOB)
+    assert not task.completed and not labeled and not bn.REPORTS
+    assert len(checked) == 1  # the search stopped at the next candidate, not after 3000 arrays
+    assert any(t == "cancelled" for _l, t, _g in bn.LOG)
 
 
 def test_a_nanopb_build_is_named_when_nothing_is_found():

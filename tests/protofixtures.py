@@ -263,7 +263,36 @@ def go_types_candidates(groups: Sequence[tuple]) -> MemoryImage:
     return MemoryImage([Region(0x1000, bytes(rodata), ".rodata"), Region(GO_DATA, data, ".data", writable=True)])
 
 
-__all__ = ["BINARIES", "DATA", "FIXTURE_FILES", "GO_DATA", "STORED", "TABLE_BLOB", "TABLE_DATA", "binary_bytes",
-           "blob_bytes", "cpp_table_image", "descriptor_blobs", "descriptor_set", "descriptor_set_bytes",
-           "encode_varint", "enum", "expected", "field", "file", "go_types_candidates", "golden", "group_tower",
-           "loaded", "manifest", "marshal_bytes", "message", "method", "service"]
+#: Where :func:`go_types_trap` puts its descriptor and its writable data.
+GO_TRAP_BLOB = 0x1020
+GO_TRAP_DATA = 0x200000
+
+
+def go_types_trap_blob(count: int) -> bytes:
+    """A descriptor whose goTypes layout is ``count`` map entries (nil elements) and then one message."""
+    entries = [message(f"E{index}", options=varint_field(7, 1)) for index in range(count)]
+    return file("g.proto", package="p", syntax="proto3", messages=entries + [message("M")])
+
+
+def go_types_trap(count: int, headers: int) -> MemoryImage:
+    """A Go-flavored image with ``headers`` distinct candidate arrays for the layout of ``go_types_trap_blob``.
+
+    The descriptor sits at :data:`GO_TRAP_BLOB`.  From :data:`GO_TRAP_DATA`
+    (writable) come the slice headers ``(array_i, count + 1, count + 1)``,
+    then one run of zeros in which array ``i`` starts ``16 * i`` bytes in:
+    every array passes its ``count`` nil elements and fails only at the last
+    one, so checking them all costs ``count * headers`` element checks.
+    """
+    blob = go_types_trap_blob(count)
+    rodata = b"\xff Go buildinf:".ljust(GO_TRAP_BLOB - 0x1000, b"\x00") + blob + bytes(16)
+    zeros = GO_TRAP_DATA + ((24 * headers + 15) & ~15)
+    table = b"".join(struct.pack("<QQQ", zeros + 16 * index, count + 1, count + 1) for index in range(headers))
+    data = table.ljust(zeros - GO_TRAP_DATA, b"\x00") + bytes(16 * (count + 1 + headers))
+    return MemoryImage([Region(0x1000, rodata, ".rodata"), Region(GO_TRAP_DATA, data, ".data", writable=True)])
+
+
+__all__ = ["BINARIES", "DATA", "FIXTURE_FILES", "GO_DATA", "GO_TRAP_BLOB", "GO_TRAP_DATA", "STORED", "TABLE_BLOB",
+           "TABLE_DATA", "binary_bytes", "blob_bytes", "cpp_table_image", "descriptor_blobs", "descriptor_set",
+           "descriptor_set_bytes", "encode_varint", "enum", "expected", "field", "file", "go_types_candidates",
+           "go_types_trap", "go_types_trap_blob", "golden", "group_tower", "loaded", "manifest", "marshal_bytes",
+           "message", "method", "service"]

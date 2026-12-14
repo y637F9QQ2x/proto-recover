@@ -8,21 +8,26 @@ The new fast paths are checked against straightforward reference versions.
 
 from __future__ import annotations
 
+import functools
 import gzip
+import itertools
 import random
+import re
 import struct
+import sys
 import time
 import zlib
 
 import pytest
 
-from proto_recover.core import binfmt, cpp, golang, locate as locate_module, recover as recover_module, \
-    registry as registry_module
+from proto_recover.core import binfmt, cpp, emit as emit_module, errors as errors_module, golang, \
+    image as image_module, locate as locate_module, recover as recover_module, registry as registry_module
 from proto_recover.core.binfmt import load_binary, load_elf, load_macho
-from proto_recover.core.descriptor import (NAME_LOAD_BASE, NAME_LOAD_PER_BYTE, name_load, parse_descriptor_set,
-                                           read_file_descriptor, scan_file_descriptor)
+from proto_recover.core.cpp import MAX_POINTERS
+from proto_recover.core.descriptor import (MAX_NAME, NAME_LOAD_BASE, NAME_LOAD_PER_BYTE, name_load,
+                                           parse_descriptor_set, read_file_descriptor, scan_file_descriptor)
 from proto_recover.core.emit import MAX_NAME_CANDIDATES, render_file
-from proto_recover.core.errors import LimitError, ParseError
+from proto_recover.core.errors import AnalysisCancelled, LimitError, ParseError
 from proto_recover.core.golang import go_types_layout, match_go_types
 from proto_recover.core.image import MemoryImage, Region, SectionHint, SymbolHint
 from proto_recover.core.locate import LocateOptions, _inflate, _message_count, locate
@@ -31,8 +36,9 @@ from proto_recover.core.recover import analyze_image, descriptor_set, export_pla
 from proto_recover.core.registry import AGGREGATES, TYPES, Registry
 from proto_recover.core.wire import len_field
 
-from protofixtures import (FIXTURE_FILES, GO_DATA, blob_bytes, cpp_table_image, descriptor_set_bytes, enum, field,
-                           file, go_types_candidates, group_tower, loaded, message, method, service)
+from protofixtures import (FIXTURE_FILES, GO_DATA, GO_TRAP_DATA, blob_bytes, cpp_table_image, descriptor_set_bytes,
+                           enum, field, file, go_types_candidates, go_types_trap, go_types_trap_blob, group_tower,
+                           loaded, message, method, service)
 
 
 def decoded(data: bytes):
@@ -720,3 +726,334 @@ def test_fixture_blobs_are_unchanged_by_the_new_checks():
         raw = blob_bytes(name)
         assert read_file_descriptor(raw, 0).end == len(raw)
         assert read_file_descriptor(raw, 0, length=len(raw)).name == name
+
+
+# --------------------------------------------------------------------------- work that grew with a product
+# Each layout below once cost the product of two sizes from the binary (minutes to hours in one call that
+# cancelling could not interrupt).  The time bounds are CPU seconds far above the fixed cost and far below
+# the old one: they catch an algorithmic regression, not a slow machine.
+
+
+#: The float default pattern before it was made unambiguous: the reference for the language it accepts.
+OLD_FLOAT_RE = re.compile(r"-?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+
+
+def float_like(rng: random.Random) -> str:
+    """A random string near the float syntax (sign, digits, point, exponent, junk)."""
+    def digits() -> str:
+        return "".join(rng.choice("0123456789") for _ in range(rng.choice((0, 0, 1, 2, 5, 12))))
+    text = rng.choice(("", "-")) + digits() + rng.choice(("", ".", ".", "..")) + digits()
+    if rng.random() < 0.5:
+        text += rng.choice("eE") + rng.choice(("", "+", "-", "+-")) + digits()
+    if rng.random() < 0.3:
+        position = rng.randint(0, len(text))
+        text = text[:position] + rng.choice("01.-eE+x ") + text[position:]
+    return text
+
+
+def test_float_default_pattern_accepts_the_same_language_as_before():
+    alphabet = "01.-eE+x"
+    checked = 0
+    for length in range(7):
+        for chars in itertools.product(alphabet, repeat=length):
+            text = "".join(chars)
+            assert bool(emit_module._FLOAT_RE.match(text)) == bool(OLD_FLOAT_RE.match(text)), text
+            checked += 1
+    assert checked == sum(len(alphabet) ** length for length in range(7))
+    rng = random.Random(56)
+    matched = 0
+    for _ in range(3000):
+        for text in (float_like(rng), "".join(rng.choice(alphabet + "23456789") for _ in range(rng.randint(0, 40)))):
+            expected = bool(OLD_FLOAT_RE.match(text))
+            assert bool(emit_module._FLOAT_RE.match(text)) == expected, text
+            matched += expected
+    assert matched > 300  # the random strings hit both outcomes
+
+
+def test_long_scalar_defaults_render_quickly_and_are_noted_briefly():
+    fields = [field("d", 1, 1, default="1" * 100_000 + "x"), field("f", 2, 2, default="1" * 100_000 + "e"),
+              field("near", 3, 1, default="1" * 4000 + "x"), field("i", 4, 5, default="1" * 100_000),
+              field("ok", 5, 1, default="1" * 4000 + ".5"), field("edge", 6, 5, default="1" * MAX_NAME),
+              field("past", 7, 5, default="1" * (MAX_NAME + 1)), field("s", 8, 9, default="y" * 100_000)]
+    raw = file("f.proto", package="p", syntax="proto2", messages=[message("M", fields)])
+    blob = decoded(raw)
+    started = time.process_time()
+    rendered = render_file(blob, Registry([blob]))
+    [item] = export_plan(analyze_image(image_of(bytes(8), raw, bytes(8))))
+    assert time.process_time() - started < 10  # the ambiguous pattern needed minutes for these defaults
+    notes = [w for w in rendered.warnings if "cannot be written" in w]
+    assert len(notes) == 5 and all(len(w) < 200 for w in notes)  # d, f, near, i and past; quoted briefly
+    assert sum("... (100001 characters)" in w for w in notes) == 2
+    assert any(w.startswith("the default value '" + "1" * 64 + "'... (4097 characters)") for w in notes)
+    for text in (rendered.text, item.text):
+        assert f"[default = {'1' * 4000}.5]" in text and f"[default = {'1' * MAX_NAME}]" in text
+        assert '[default = "' + "y" * 100_000 + '"]' in text  # string defaults are not capped
+        assert "1" * 4001 + "x" not in text and "1" * (MAX_NAME + 1) not in text
+
+
+def test_pointer_index_is_linear_in_the_targets_a_chunk_holds():
+    chunk = image_module._INDEX_CHUNK
+    targets = [0x10000000 + 16 * index for index in range(20000)]
+    hot = 0x30000000  # pointed to far more often than the limit
+    words = [0] * (2 * chunk)
+    for index, target in enumerate(targets):
+        words[index] = target
+        words[chunk + 3 * index + 1] = target
+    for index in range(MAX_POINTERS + 44):
+        words[30000 + index] = hot
+        words[chunk + 70000 + index] = hot
+    start = 0x100000
+    img = MemoryImage([Region(start, struct.pack(f"<{len(words)}Q", *words))])
+    ticks: list = []
+    started = time.process_time()
+    index_of = img.pointer_index(targets + [hot], limit=MAX_POINTERS, tick=lambda: ticks.append(1))
+    assert time.process_time() - started < 30  # one scan of the chunk per matched target took about 80 s
+    assert len(ticks) == 2
+    for index, target in enumerate(targets):
+        assert index_of[target] == [start + 8 * index, start + 8 * (chunk + 3 * index + 1)]
+    assert index_of[hot] == [start + 8 * (30000 + index) for index in range(MAX_POINTERS)]
+    for target in targets[::2500] + [hot]:
+        assert index_of[target] == list(img.find_pointers(target, limit=MAX_POINTERS))
+
+
+def test_pointer_index_polls_before_each_chunk(monkeypatch):
+    monkeypatch.setattr(image_module, "_INDEX_CHUNK", 16)
+    targets = [0x5000 + 8 * index for index in range(4)]
+    img = MemoryImage([Region(0x1000, struct.pack("<48Q", *(targets[i % 4] for i in range(48))))])  # 3 chunks
+    calls: list = []
+
+    def cancelling() -> None:
+        calls.append(1)
+        if len(calls) == 2:
+            raise AnalysisCancelled("stop")
+
+    with pytest.raises(AnalysisCancelled):
+        img.pointer_index(targets, tick=cancelling)
+    assert len(calls) == 2
+    calls.clear()
+    index_of = img.pointer_index(targets, tick=lambda: calls.append(1))
+    assert len(calls) == 3 and all(len(index_of[t]) == 12 for t in targets)
+    calls.clear()
+    full = img.pointer_index(targets, limit=4, tick=lambda: calls.append(1))
+    assert len(calls) == 1 and all(len(full[t]) == 4 for t in targets)  # every target was full after one chunk
+    assert img.pointer_index(targets, limit=0, tick=lambda: calls.append(1)) == {t: [] for t in targets}
+    assert len(calls) == 1
+
+
+def reference_pointer_index(img: MemoryImage, targets, limit: int):
+    """The reference: the index as it was built before (one list.index scan per hit)."""
+    p = img.ptrsize
+    wanted = {}
+    for target in targets:
+        if 0 <= target < (1 << (8 * p)):
+            wanted[int.from_bytes(img.pack_pointer(target), sys.byteorder)] = target
+    index = {target: [] for target in wanted.values()}
+    code = "Q" if p == 8 else "I"
+    for region in img.regions:
+        skip = (-region.start) % p
+        count = max(0, (len(region.data) - skip) // p)
+        words = memoryview(region.data)[skip:skip + count * p].cast(code)
+        for base in range(0, count, image_module._INDEX_CHUNK):
+            chunk = words[base:base + image_module._INDEX_CHUNK].tolist()
+            for word in wanted.keys() & chunk:
+                hits = index[wanted[word]]
+                pos = chunk.index(word)
+                while len(hits) < limit:
+                    hits.append(region.start + skip + (base + pos) * p)
+                    try:
+                        pos = chunk.index(word, pos + 1)
+                    except ValueError:
+                        break
+    return index
+
+
+def test_pointer_index_matches_the_reference_on_many_layouts(monkeypatch):
+    rng = random.Random(57)
+    layouts = 0
+    for ptrsize, big in [(8, False), (4, False), (8, True), (4, True)] * 500:
+        monkeypatch.setattr(image_module, "_INDEX_CHUNK", rng.choice((1, 3, 8, 1 << 18)))
+        targets = [rng.randrange(1 << (8 * ptrsize)) for _ in range(rng.randint(1, 6))] + [0]
+        regions = []
+        start = rng.randrange(0x1000, 0x1010)  # aligned or not
+        for _ in range(rng.randint(1, 3)):
+            data = bytearray(rng.randrange(256) for _ in range(rng.randint(0, 120)))
+            for _ in range(rng.randint(0, 12)):  # plant copies of targets, aligned or not, some many times
+                target = rng.choice(targets)
+                pos = rng.randrange(max(1, len(data) - ptrsize + 1))
+                data[pos:pos + ptrsize] = target.to_bytes(ptrsize, "big" if big else "little")
+            regions.append(Region(start, bytes(data)))
+            start += len(data) + rng.randint(0, 9)
+        img = MemoryImage(regions, ptrsize=ptrsize, big_endian=big)
+        asked = targets + [-1, 1 << (8 * ptrsize), rng.choice(targets)]
+        for limit in (0, 1, 3, 4096):
+            index_of = img.pointer_index(asked, limit=limit)
+            assert index_of == reference_pointer_index(img, asked, limit), (limit, targets)
+            if limit:
+                for target in targets:
+                    assert index_of[target] == list(img.find_pointers(target, limit=limit)), (target, limit)
+        layouts += 1
+    assert layouts == 2000
+
+
+def tiny_copies(count: int) -> MemoryImage:
+    """``count`` copies of one 15-byte descriptor: more than enough to index the pointers to them."""
+    blob = len_field(1, "abcd.proto") + len_field(2, "p")
+    return image_of(*(bytes(1) + blob for _ in range(count)))
+
+
+def test_the_pointer_index_of_an_analysis_polls_for_cancelling(monkeypatch):
+    monkeypatch.setattr(recover_module, "cancel_poll", functools.partial(errors_module.cancel_poll, interval=0))
+    img = tiny_copies(4000)
+    seen: list = []
+    with pytest.raises(AnalysisCancelled) as caught:
+        analyze_image(img, progress=seen.append,
+                      should_cancel=lambda: any(m.startswith("Indexing pointers to 4000") for m in seen))
+    assert any(entry.name == "pointer_index" for entry in caught.traceback)  # stopped inside the index
+    calls: list = []
+    real = MemoryImage.pointer_index
+    monkeypatch.setattr(MemoryImage, "pointer_index",
+                        lambda self, targets, **kwargs: calls.append(kwargs) or real(self, targets, **kwargs))
+    assert len(analyze_image(img).files[0].copies) == 4000
+    assert calls[-1]["tick"] is None and calls[-1]["limit"] == MAX_POINTERS
+    analyze_image(img, should_cancel=lambda: False)
+    assert callable(calls[-1]["tick"])
+
+
+def recorded_budgets(monkeypatch) -> list:
+    """The goTypes budgets the analyses make from now on."""
+    made: list = []
+
+    class Recorded(golang.GoTypesBudget):
+        def __init__(self, total=None) -> None:
+            super().__init__(total)
+            made.append(self)
+
+    monkeypatch.setattr(recover_module, "GoTypesBudget", Recorded)
+    return made
+
+
+def test_go_types_search_over_many_distinct_arrays_is_bounded(monkeypatch):
+    budgets = recorded_budgets(monkeypatch)
+    count = headers = 3000
+    img = go_types_trap(count, headers)
+    started = time.process_time()
+    recovery = analyze_image(img)
+    assert time.process_time() - started < 30  # count * headers element checks took minutes
+    [item] = recovery.files
+    assert item.flavor == "go" and item.go_types is None
+    [budget] = budgets
+    assert budget.capped and budget.used == golang.MAX_GO_TYPES_ELEMENTS < count * headers
+    assert (f"stopped matching Go goTypes tables after {golang.MAX_GO_TYPES_ELEMENTS} element checks"
+            in recovery.warnings)
+    monkeypatch.setattr(golang, "MAX_GO_TYPES_ELEMENTS", 50_000)
+    budgets.clear()
+    small = analyze_image(img)
+    assert budgets[0].used == 50_000 and "stopped matching Go goTypes tables after 50000 element checks" in \
+        small.warnings
+    budgets.clear()
+    few = analyze_image(go_types_trap(100, 100))  # under the budget: every array is checked, none fits
+    assert few.files[0].go_types is None and budgets[0].used == 100 * 101 and not budgets[0].capped
+    assert not any("goTypes" in w for w in few.warnings)
+
+
+def test_go_types_search_over_many_distinct_arrays_can_be_cancelled(monkeypatch):
+    budgets = recorded_budgets(monkeypatch)
+    monkeypatch.setattr(golang, "cancel_poll", functools.partial(errors_module.cancel_poll, interval=0))
+    checked: list = []
+    real = golang._check
+    monkeypatch.setattr(golang, "_check", lambda *args: checked.append(args[1]) or real(*args))
+    with pytest.raises(AnalysisCancelled):
+        analyze_image(go_types_trap(3000, 3000), should_cancel=lambda: bool(checked))
+    assert len(checked) == 1 and budgets[0].used == 3001  # the next candidate header's poll stopped it
+
+
+def test_go_types_search_polls_every_candidate_header():
+    shape = golang._shape(go_types_layout(decoded(go_types_trap_blob(50))))
+    ticks: list = []
+    assert golang._fits(go_types_trap(50, 300), shape, lambda: ticks.append(1)) is None
+    assert len(ticks) >= 300  # all 300 headers sit in the first search window
+
+
+def test_long_go_types_array_checks_poll_and_charge_the_budget():
+    count = 10000
+    img = go_types_trap(count, 1)
+    shape = golang._shape(go_types_layout(decoded(go_types_trap_blob(count))))
+    array = GO_TRAP_DATA + 32
+    ticks: list = []
+    budget = golang.GoTypesBudget()
+    assert golang._check(img, array, shape, lambda: ticks.append(1), budget) is None  # fails at the last element
+    assert len(ticks) == 2 and budget.used == count + 1 and not budget.capped
+    small = golang.GoTypesBudget(5000)
+    assert golang._check(img, array, shape, None, small) is None
+    assert small.capped and small.used == 5000 and small.left == 0
+    assert golang._fits(img, shape, None, small) is None  # an exhausted budget searches no further
+
+    def cancelling() -> None:
+        raise AnalysisCancelled("stop")
+
+    charged = golang.GoTypesBudget()
+    with pytest.raises(AnalysisCancelled):
+        golang._check(img, array, shape, cancelling, charged)
+    assert charged.used == 4097 and not charged.capped
+    assert golang.GoTypesBudget(-5).total == 0 and match_go_types(img, go_types_layout(decoded(
+        go_types_trap_blob(count))), budget=golang.GoTypesBudget(0)) is None
+
+
+def test_import_aliases_of_many_files_sharing_a_last_component_cost_the_path_length():
+    names = [f"d{k}/x.proto" for k in range(20000)] + ["a/d7/x.proto"]
+    reg = Registry([decoded(file(name, package="p")) for name in names], builtins=False)
+    started = time.process_time()
+    assert all(reg.import_alias(f"q{k}/x.proto") is None for k in range(200_000))
+    assert reg.import_alias("z/d7/x.proto") == "d7/x.proto"
+    assert reg.import_alias("z/a/d7/x.proto") == "a/d7/x.proto"  # the longest name the path ends with
+    assert reg.import_alias("d7/x.proto") == "d7/x.proto" and reg.import_alias("x.proto") is None
+    assert time.process_time() - started < 30  # comparing every path with every such name took minutes
+
+
+def test_an_importer_of_many_paths_next_to_many_files_is_related_quickly():
+    count, imports = 10000, 100_000
+    importer = file("imp.proto", package="p", deps=[f"q{k}/x.proto" for k in range(imports)] + ["z/d9/x.proto"])
+    tiny = [file(f"d{k}/x.proto", package="p") for k in range(count)]
+    img = image_of(bytes(8), importer, *(bytes(1) + blob for blob in tiny), bytes(8))
+    started = time.process_time()
+    recovery = analyze_image(img)
+    assert time.process_time() - started < 30  # the per-path name scan took over a minute here
+    item = recovery.file("imp.proto")
+    assert len(recovery.files) == count + 1
+    assert item.missing == tuple(f"q{k}/x.proto" for k in range(imports))
+    assert item.aliases == (("z/d9/x.proto", "d9/x.proto"),)
+
+
+def test_import_alias_matches_the_reference_on_many_registries():
+    rng = random.Random(59)
+    parts = ("a", "b", "x.proto", "y.proto", "", "/", "a/b")
+    for _ in range(2000):
+        names = {"/".join(rng.choice(parts) for _ in range(rng.randint(1, 4))) for _ in range(rng.randint(1, 6))}
+        if rng.random() < 0.3:
+            names.add("/" + rng.choice(sorted(names)))
+        if rng.random() < 0.3:
+            names.add(rng.choice(sorted(names)) + "/")
+        reg = Registry([decoded(file(name, package="p")) for name in sorted(names)], builtins=False)
+        for round_ in range(2):
+            for _ in range(8):
+                path = "/".join(rng.choice(parts) for _ in range(rng.randint(1, 6)))
+                if rng.random() < 0.2:
+                    path = rng.choice(("/", "z/")) + path
+                expected = string_import_alias(reg, path)
+                assert reg.import_alias(path) == expected, (sorted(reg.files), path)
+                assert reg.import_alias(path) == expected  # the remembered answer too
+            if round_ == 0:  # a file added later is found too
+                reg.add_file(decoded(file("/".join(rng.choice(parts) for _ in range(rng.randint(1, 5))),
+                                          package="p")))
+
+
+def test_import_alias_stays_exact_when_every_name_hash_collides(monkeypatch):
+    monkeypatch.setattr(registry_module, "hash", lambda value: 0, raising=False)  # one bucket for every name
+    rng = random.Random(60)
+    parts = ("a", "b", "x.proto", "", "a/b")
+    for _ in range(300):
+        names = {"/".join(rng.choice(parts) for _ in range(rng.randint(1, 4))) for _ in range(rng.randint(1, 8))}
+        reg = Registry([decoded(file(name, package="p")) for name in sorted(names)], builtins=False)
+        for _ in range(10):
+            path = "/".join(rng.choice(parts) for _ in range(rng.randint(1, 6)))
+            assert reg.import_alias(path) == string_import_alias(reg, path), (sorted(reg.files), path)

@@ -157,12 +157,18 @@ class MemoryImage:
                         return
                 pos = find(data, needle, pos + 1)
 
-    def pointer_index(self, targets: Iterable[int], *, limit: int = 4096) -> Dict[int, List[int]]:
+    def pointer_index(self, targets: Iterable[int], *, limit: int = 4096,
+                      tick: Optional[Callable[[], None]] = None) -> Dict[int, List[int]]:
         """``target -> what find_pointers(target, limit=limit) lists``, for many targets in one pass over the image.
 
         Scanning the image once per target costs the image size times the
         number of targets (thousands of descriptors in a large binary); this
-        reads every pointer-aligned word once and looks it up instead.
+        reads every pointer-aligned word once and looks it up instead.  A
+        chunk of words that holds no wanted pointer is skipped by one set
+        test; a chunk that does is walked once, whatever the number of
+        targets it holds, and a target with ``limit`` hits is no longer
+        looked for.  ``tick`` is called before each chunk (a cancellation
+        poll that may raise).
         """
         p = self.ptrsize
         wanted: Dict[int, int] = {}  # the word as this machine reads it -> target
@@ -170,7 +176,8 @@ class MemoryImage:
             if 0 <= target < (1 << (8 * p)):
                 wanted[int.from_bytes(self.pack_pointer(target), sys.byteorder)] = target
         index: Dict[int, List[int]] = {target: [] for target in wanted.values()}
-        if not wanted:
+        open_words = set(wanted) if limit > 0 else set()  # the words of targets still short of the limit
+        if not open_words:
             return index
         code = "Q" if p == 8 else "I"
         for region in self.regions:
@@ -178,14 +185,19 @@ class MemoryImage:
             count = max(0, (len(region.data) - skip) // p)
             words = memoryview(region.data)[skip:skip + count * p].cast(code)
             for base in range(0, count, _INDEX_CHUNK):
+                if not open_words:
+                    return index
+                if tick is not None:
+                    tick()
                 chunk = words[base:base + _INDEX_CHUNK].tolist()
-                for word in wanted.keys() & chunk:
-                    hits = index[wanted[word]]
-                    pos = chunk.index(word)
-                    while len(hits) < limit:
-                        hits.append(region.start + skip + (base + pos) * p)
-                        try:
-                            pos = chunk.index(word, pos + 1)
-                        except ValueError:
-                            break
+                if open_words.isdisjoint(chunk):
+                    continue
+                first = region.start + skip + base * p
+                for pos in [i for i, word in enumerate(chunk) if word in open_words]:
+                    word = chunk[pos]
+                    if word in open_words:
+                        hits = index[wanted[word]]
+                        hits.append(first + pos * p)
+                        if len(hits) >= limit:
+                            open_words.discard(word)
         return index

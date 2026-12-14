@@ -24,9 +24,15 @@ from .image import MemoryImage, Region, find
 from .message import Message
 
 __all__ = [
-    "GoTypeEntry", "GoTypesMatch", "go_import_path", "go_sanitized", "go_types_layout", "go_types_var",
-    "legacy_var", "match_go_types", "raw_desc_var",
+    "MAX_GO_TYPES_ELEMENTS", "GoTypeEntry", "GoTypesBudget", "GoTypesMatch", "go_import_path", "go_sanitized",
+    "go_types_layout", "go_types_var", "legacy_var", "match_go_types", "raw_desc_var",
 ]
+
+#: Most goTypes array elements the searches of one analysis check (crafted data can offer thousands of
+#: candidate arrays for a layout of thousands of elements: the product would take hours).
+MAX_GO_TYPES_ELEMENTS = 1 << 21
+#: Elements an array check covers between two cancellation polls.
+_TICK_ELEMENTS = 4096
 
 _KEYWORDS = frozenset({"break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for",
                        "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return",
@@ -135,6 +141,25 @@ def go_types_layout(file: Message) -> Tuple[GoTypeEntry, ...]:
     return tuple(entries)
 
 
+class GoTypesBudget:
+    """The goTypes array elements the searches of one analysis may still check.
+
+    One budget is shared by every :func:`match_go_types` call of an analysis.
+    ``capped`` tells that a search stopped because the budget ran out.
+    """
+
+    __slots__ = ("capped", "left", "total")
+
+    def __init__(self, total: Optional[int] = None) -> None:
+        self.total = MAX_GO_TYPES_ELEMENTS if total is None else max(0, total)
+        self.left = self.total
+        self.capped = False
+
+    @property
+    def used(self) -> int:
+        return self.total - self.left
+
+
 @dataclass(frozen=True)
 class GoTypesMatch:
     """The goTypes slice of one file: its header (the variable), backing array and ``(entry, type, data)``."""
@@ -165,34 +190,57 @@ def _shape(layout: Sequence[GoTypeEntry]) -> Tuple[int, ...]:
                  for e in layout)
 
 
-def _check(image: MemoryImage, array: int, shape: Sequence[int]) -> Optional[Tuple[List[Tuple[int, int]], bool]]:
-    """``((type, data) per element, Go kinds as expected)`` when the array at ``array`` fits ``shape``."""
+def _check(image: MemoryImage, array: int, shape: Sequence[int], tick: Optional[Callable[[], None]] = None,
+           budget: Optional[GoTypesBudget] = None) -> Optional[Tuple[List[Tuple[int, int]], bool]]:
+    """``((type, data) per element, Go kinds as expected)`` when the array at ``array`` fits ``shape``.
+
+    ``budget`` is charged one per element examined; when it runs out the
+    check fails and the budget is marked capped.  ``tick`` (a cancellation
+    poll that may raise) is called every :data:`_TICK_ELEMENTS` elements.
+    """
     p = image.ptrsize
-    data = image.read(array, 2 * p * len(shape))
-    if data is None:
+    size = 2 * p * len(shape)
+    region = image.region_at(array)
+    if region is None or array + size > region.end:
         return None
+    offset = array - region.start
+    data = memoryview(region.data)[offset:offset + size]  # no copy: crafted data offers thousands of arrays
+    room = len(shape) if budget is None else min(len(shape), budget.left)
     pairs = []
     kinds = True
     order = "big" if image.big_endian else "little"
-    for index, element in enumerate(shape):
-        rtype = int.from_bytes(data[2 * p * index:2 * p * index + p], order)
-        value = int.from_bytes(data[2 * p * index + p:2 * p * (index + 1)], order)
-        if element == _NIL:
-            if rtype or value:
+    examined = 0
+    try:
+        for index, element in enumerate(shape):
+            if index >= room:
+                if budget is not None:
+                    budget.capped = True
                 return None
-        else:
-            if not rtype or not _readonly_data(image.region_at(rtype)):
-                return None
-            enum = element == _ENUM
-            if enum != bool(value) or (value and not image.contains(value)):
-                return None
-            kind = _kind(image, rtype)
-            kinds = kinds and kind == (_KIND_INT32 if enum else _KIND_POINTER)
-        pairs.append((rtype, value))
-    return pairs, kinds
+            examined = index + 1
+            if tick is not None and index and not index % _TICK_ELEMENTS:
+                tick()
+            rtype = int.from_bytes(data[2 * p * index:2 * p * index + p], order)
+            value = int.from_bytes(data[2 * p * index + p:2 * p * (index + 1)], order)
+            if element == _NIL:
+                if rtype or value:
+                    return None
+            else:
+                if not rtype or not _readonly_data(image.region_at(rtype)):
+                    return None
+                enum = element == _ENUM
+                if enum != bool(value) or (value and not image.contains(value)):
+                    return None
+                kind = _kind(image, rtype)
+                kinds = kinds and kind == (_KIND_INT32 if enum else _KIND_POINTER)
+            pairs.append((rtype, value))
+        return pairs, kinds
+    finally:
+        if budget is not None:
+            budget.left -= examined
 
 
-def _fits(image: MemoryImage, shape: Tuple[int, ...], tick: Optional[Callable[[], None]] = None) -> _Fits:
+def _fits(image: MemoryImage, shape: Tuple[int, ...], tick: Optional[Callable[[], None]] = None,
+          budget: Optional[GoTypesBudget] = None) -> _Fits:
     """The one ``(header, array, kinds)`` of a slice ``(pointer, n, n)`` in writable memory whose array fits ``shape``.
 
     Every header is a candidate of its own, but the array check runs once
@@ -200,8 +248,12 @@ def _fits(image: MemoryImage, shape: Tuple[int, ...], tick: Optional[Callable[[]
     array) and no per-element data is kept.  Candidates whose type
     descriptors have the expected Go kinds (verified) win over the others;
     ``None`` when no candidate fits or the answer is ambiguous (the search
-    stops at a second verified candidate, which settles that).
+    stops at a second verified candidate, which settles that).  ``tick`` is
+    called for every candidate header and between search windows.  Once
+    ``budget`` runs out the search stops and the answer is ``None`` too.
     """
+    if budget is not None and budget.capped:
+        return None
     p = image.ptrsize
     needle = image.pack_pointer(len(shape)) * 2
     verdicts: Dict[int, Optional[bool]] = {}  # array -> None (does not fit) or its kinds flag
@@ -214,12 +266,16 @@ def _fits(image: MemoryImage, shape: Tuple[int, ...], tick: Optional[Callable[[]
             continue
         pos = find(region.data, needle, p, tick=tick)
         while pos >= 0:
+            if tick is not None:
+                tick()
             header = region.start + pos - p
             if header % p == 0:
                 array = image.read_pointer(header)
                 if array and image.contains(array):
                     if array not in verdicts:
-                        checked = _check(image, array, shape)
+                        checked = _check(image, array, shape, tick, budget)
+                        if budget is not None and budget.capped:
+                            return None
                         verdicts[array] = None if checked is None else checked[1]
                     kinds = verdicts[array]
                     if kinds is True:
@@ -241,7 +297,8 @@ def _fits(image: MemoryImage, shape: Tuple[int, ...], tick: Optional[Callable[[]
 
 def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
                    cache: Optional[Dict[Tuple[int, ...], _Fits]] = None, *,
-                   should_cancel: Optional[Callable[[], bool]] = None) -> Optional[GoTypesMatch]:
+                   should_cancel: Optional[Callable[[], bool]] = None,
+                   budget: Optional[GoTypesBudget] = None) -> Optional[GoTypesMatch]:
     """Find the goTypes slice for ``layout`` through its ``(pointer, len, cap)`` header.
 
     Every candidate header must point at a backing array whose elements fit
@@ -251,8 +308,12 @@ def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
     ``cache`` (an empty dict to start with, then passed to every call on the
     same image) keeps what fits each table shape: the many files of a large
     program that have tables of the same shape are then checked once.
-    ``should_cancel`` is asked between the windows of the search and stops
-    it with :class:`~.errors.AnalysisCancelled`.
+    ``budget`` (shared by the calls of one analysis; a fresh one of
+    :data:`MAX_GO_TYPES_ELEMENTS` when not given) bounds the array elements
+    the search checks: past it the answer is ``None`` and ``budget.capped``
+    is set.  ``should_cancel`` is asked during the search (per candidate,
+    between windows and within long arrays) and stops it with
+    :class:`~.errors.AnalysisCancelled`.
     """
     if not layout or not any(e.kind != MAP_ENTRY for e in layout):
         return None
@@ -260,7 +321,8 @@ def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
     if cache is None:
         cache = {}
     if shape not in cache:
-        cache[shape] = _fits(image, shape, cancel_poll(should_cancel))
+        cache[shape] = _fits(image, shape, cancel_poll(should_cancel),
+                             budget if budget is not None else GoTypesBudget())
     winner = cache[shape]
     if winner is None:
         return None

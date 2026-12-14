@@ -96,8 +96,10 @@ class Registry:
         self.conflicts: List[str] = []
         self._extensions: Optional[Dict[Tuple[str, int], Symbol]] = None
         self._aliases: Dict[str, Optional[str]] = {}
-        #: Recovered names by their last "/" component (built when an import path is first looked up).
-        self._by_base: Optional[Dict[str, List[str]]] = None
+        #: Recovered names by a hash of their "/" components folded from the last one, with their component
+        #: count (built when an import path is first looked up), and the most components of any name.
+        self._suffixes: Optional[Dict[int, List[Tuple[str, int]]]] = None
+        self._most_parts = 0
         self._root = _Node()
         self._last_scopes: Tuple[str, List[_Node]] = ("", [])
         self._chars = 0
@@ -151,7 +153,7 @@ class Registry:
         self.files[name] = file
         self._extensions = None
         self._aliases = {}
-        self._by_base = None
+        self._suffixes = None
         self._last_scopes = ("", [])
         package = str(file.get("package", ""))
         parts = package.split(".") if package else []
@@ -299,6 +301,22 @@ class Registry:
     def extension(self, extendee: str, number: int) -> Optional[Symbol]:
         return self.extensions().get((extendee.lstrip("."), number))
 
+    def _suffix_index(self) -> Dict[int, List[Tuple[str, int]]]:
+        """Recovered names by the hash of their ``/`` components folded from the last one (see :meth:`import_alias`)."""
+        if self._suffixes is None:
+            index: Dict[int, List[Tuple[str, int]]] = {}
+            most = 0
+            for name in self.files:
+                parts = name.split("/")
+                key = 0
+                for part in reversed(parts):
+                    key = hash((key, part))
+                index.setdefault(key, []).append((name, len(parts)))
+                most = max(most, len(parts))
+            self._suffixes = index
+            self._most_parts = most
+        return self._suffixes
+
     def import_alias(self, path: str) -> Optional[str]:
         """The recovered file an import path that was not recovered refers to, when exactly one name fits.
 
@@ -306,21 +324,33 @@ class Registry:
         others import it by (gogo protobuf registers ``gogo.proto``, which is
         imported as ``github.com/gogo/protobuf/gogoproto/gogo.proto``).  The
         longest recovered name the path ends with (after a ``/``) is taken.
-        A name the path ends with has the path's last component as its own,
-        so only the names with that last component are compared: the cost is
-        the length of the path, not its square (paths come from the binary).
+        Such a name is the path's last few ``/`` components, so the names are
+        indexed by a hash of their components folded from the last one: the
+        path's own components are folded the same way, from the last, and
+        each prefix of that fold is looked up, longest first.  A lookup costs
+        the length of the path (paths and names come from the binary, and
+        thousands of names can share a last component); the index holds one
+        entry per recovered file.
         """
         if path in self.files:
             return path
         if path in self._aliases:
             return self._aliases[path]
-        if self._by_base is None:
-            self._by_base = {}
-            for name in self.files:
-                self._by_base.setdefault(name.rsplit("/", 1)[-1], []).append(name)
-        base = path.rsplit("/", 1)[-1]
-        candidates = [name for name in self._by_base.get(base, ()) if path.endswith("/" + name)]
-        alias = max(candidates, key=len) if candidates else None
+        index = self._suffix_index()
+        pieces = path.rsplit("/", self._most_parts)  # the first piece stays in front of every candidate
+        keys = []
+        key = 0
+        for part in reversed(pieces[1:]):
+            key = hash((key, part))
+            keys.append(key)
+        alias = None
+        for depth in range(len(keys), 0, -1):  # the deepest match is the longest name
+            for name, parts in index.get(keys[depth - 1], ()):
+                if parts == depth and path.endswith("/" + name):  # rules out a hash collision
+                    alias = name
+                    break
+            if alias is not None:
+                break
         self._aliases[path] = alias
         return alias
 

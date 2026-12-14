@@ -354,7 +354,7 @@ def test_shipped_files_name_no_machine_paths():
             assert needle not in raw, (_rel(path), needle)
 
 
-ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with claude", "anthro" + "pic", "claude" + ".ai")
+ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic", "cl" + "aude" + ".ai")
 """Spelled in pieces so that this file does not match itself."""
 
 
