@@ -166,3 +166,46 @@ def test_message_order_and_counts():
     assert [full for full, _e, _p in d.iter_enums(f)] == ["ord.E", "ord.A.EA", "ord.A.A1.EA11", "ord.B.EB"]
     assert d.is_map_entry(next(m for full, m, _p in d.iter_messages(f) if full == "ord.A.MEntry"))
     assert d.file_counts(f) == {"messages": 6, "enums": 4, "services": 1, "methods": 0, "extensions": 2, "fields": 1}
+
+
+@pytest.mark.parametrize("tail, field_name", [
+    (b"Protocol error", "public_dependency"),  # 'P' = field 10, 'r' = 114: an import index out of range
+    (b"Xenial", "weak_dependency"),  # 'X' = field 11, 'e' = 101
+    (b"proto3 stuff", "edition"),  # 'p' = field 14, 'r' = 114 on a file that is not an editions file
+])
+def test_scan_does_not_read_an_adjacent_string_as_more_fields(tail, field_name):
+    blob = file("app/a.proto", package="app", deps=["app/dep.proto"], messages=[message("A", [field("x", 1)])])
+    found, _examined = d.scan_file_descriptor(b"\0" * 16 + blob + tail + b"\0" * 16, 16)
+    assert found is not None and found.size == len(blob) and not found.file.has(field_name)
+
+
+def test_scan_does_not_read_an_adjacent_string_as_an_option_import():
+    blob = file("a.proto", package="app", syntax="proto3", messages=[message("A", [field("x", 1)])])
+    tail = b"zlib: invalid stored block lengths; zlib: invalid distance too far back" * 2
+    found, _examined = d.scan_file_descriptor(blob + tail, 0)
+    assert found is not None and found.size == len(blob) and not found.file.has("option_dependency")
+
+
+def test_scan_keeps_import_indexes_editions_and_option_imports_that_fit():
+    blob = file("a.proto", package="app", deps=["b.proto", "c.proto"], public=[0, 1], weak=[1],
+                messages=[message("A", [field("x", 1)])])
+    found, _examined = d.scan_file_descriptor(blob + b"\0" * 8, 0)
+    assert found.size == len(blob) and found.file.list("public_dependency") == [0, 1]
+    assert found.file.list("weak_dependency") == [1]
+    edition_2023 = file("e.proto", package="app", syntax="editions", edition=1000, messages=[message("A")])
+    found, _examined = d.scan_file_descriptor(edition_2023 + b"\0" * 8, 0)
+    assert found.size == len(edition_2023) and found.file.get("edition") == 1000
+    edition_2024 = file("f.proto", package="app", syntax="editions", edition=d.EDITION_2024,
+                        option_deps=["opts.proto"], messages=[message("A")])
+    found, _examined = d.scan_file_descriptor(edition_2024 + b"\0" * 8, 0)
+    assert found.size == len(edition_2024) and found.file.list("option_dependency") == ["opts.proto"]
+    too_early = file("g.proto", package="app", syntax="editions", edition=1000, option_deps=["opts.proto"],
+                     messages=[message("A")])
+    found, _examined = d.scan_file_descriptor(too_early + b"\0" * 8, 0)
+    assert found.size < len(too_early) and not found.file.has("option_dependency")
+
+
+def test_invalid_names_give_one_warning_per_kind():
+    body = len_field(1, b"x.proto") + len_field(2, b"p") + b"\x22\x00" * 50000 + len_field(5, b"\x0a\x021E")
+    blob = d.read_file_descriptor(body, 0, length=len(body))
+    assert blob.warnings == ("invalid message type names (50000), such as None", "invalid enum type name '1E'")

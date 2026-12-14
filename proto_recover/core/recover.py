@@ -144,10 +144,10 @@ class Recovery:
         return next((f for f in self.files if f.name == name), None)
 
 
-def _is_go(image: MemoryImage, sections: Sequence[SectionHint]) -> bool:
+def _is_go(image: MemoryImage, sections: Sequence[SectionHint], tick: Optional[Callable[[], None]] = None) -> bool:
     if any("gopclntab" in s.name or s.name.endswith("go.buildinfo") for s in sections):
         return True
-    return any(find(region.data, _GO_BUILDINFO) >= 0 for region in image.regions)
+    return any(find(region.data, _GO_BUILDINFO, tick=tick) >= 0 for region in image.regions)
 
 
 def _flavor(found: Found, copies: Sequence[Found], tables: Sequence[CppTable], go: bool) -> str:
@@ -192,13 +192,14 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
     groups = unique_files(located.found)
     registry = Registry([found.file for found, _copies in groups])
     names = Counter(found.name for found, _copies in groups)
-    go = _is_go(image, sections)
+    tick = cancel_poll(should_cancel)
+    go = _is_go(image, sections, tick)
     pointers: Optional[Mapping[int, Sequence[int]]] = None
     addresses = {copy.address for _found, copies in groups for copy in copies if not copy.compressed}
     if options.tables and len(addresses) > _INDEX_THRESHOLD:
         if progress is not None:
             progress(f"Indexing pointers to {len(addresses)} descriptors")
-        pointers = image.pointer_index(addresses, limit=MAX_POINTERS, tick=cancel_poll(should_cancel))
+        pointers = image.pointer_index(addresses, limit=MAX_POINTERS, tick=tick)
     go_cache: Dict = {}
     go_budget = GoTypesBudget()
     label_cache: Dict = {}
@@ -214,9 +215,9 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
     warnings = list(located.warnings) + _label_warnings(label_cache) + _go_warnings(go_budget) + registry.conflicts
     hints: List[Hint] = []
     if not files:
-        hints = runtime_hints(image)
+        hints = runtime_hints(image, tick=tick)
     elif not options.compressed:
-        hints = [h for h in runtime_hints(image) if h.runtime == "pyinstaller"]
+        hints = [h for h in runtime_hints(image, tick=tick) if h.runtime == "pyinstaller"]
     stats = dict(located.stats)
     stats["files"] = len(files)
     return Recovery(tuple(files), registry, tuple(hints), tuple(warnings), stats, go)
@@ -309,7 +310,7 @@ def recover_one(image: MemoryImage, found: Found, sections: Sequence[SectionHint
     registry = Registry([found.file] + [f for f in others if f.get("name") != found.name])
     label_cache: Dict = {}
     go_budget = GoTypesBudget()
-    item = relate(image, found, [found], registry, go=_is_go(image, sections), options=options, data_refs=data_refs,
+    item = relate(image, found, [found], registry, go=_is_go(image, sections, cancel_poll(should_cancel)), options=options, data_refs=data_refs,
                   label_cache=label_cache, should_cancel=should_cancel, go_budget=go_budget)
     warnings = _label_warnings(label_cache) + _go_warnings(go_budget) + registry.conflicts
     return Recovery((item,), registry, (), tuple(warnings), {"files": 1}, item.flavor == FLAVOR_GO)

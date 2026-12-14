@@ -40,6 +40,8 @@ MAX_NAME = 4096
 NAME_LOAD_PER_BYTE = 64
 NAME_LOAD_BASE = 1 << 16
 SYNTAXES = ("proto2", "proto3", "editions")
+#: ``Edition.EDITION_2024``, the first edition with ``import option`` (``option_dependency``).
+EDITION_2024 = 1001
 #: A scanned blob must have at least one of these besides its name.
 CONTENT_FIELDS = ("package", "dependency", "message_type", "enum_type", "service", "extension", "syntax", "edition")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -83,9 +85,26 @@ def _plausible_name(name: Any) -> bool:
     return isinstance(name, str) and 0 < len(name) <= MAX_NAME and _printable(name)
 
 
-def _plausible(field: str, values: List[Any]) -> bool:
-    """Scan-time check of one top-level field (an implausible value ends the blob before it)."""
+def _plausible(field: str, values: List[Any], file: Message) -> bool:
+    """Scan-time check of one top-level field against the fields read before it (``file``).
+
+    An implausible value ends the blob before it: the bytes after a blob
+    with no length of its own (a string that follows it, say) must not
+    read as more of the blob.  The checks follow what protoc writes:
+    import indexes point into ``dependency`` (field 3, read before 10 and
+    11), ``edition`` is set only for an editions file (``syntax``, field
+    12, comes first) and option imports exist from edition 2024 on.
+    """
     value = values[0] if values else None
+    if field in ("public_dependency", "weak_dependency"):
+        count = len(file.list("dependency"))
+        return all(isinstance(v, int) and 0 <= v < count for v in values)
+    if field == "edition":
+        return file.get("syntax") == "editions"
+    if field == "option_dependency":
+        edition = file.get("edition")
+        if file.get("syntax") != "editions" or not isinstance(edition, int) or edition < EDITION_2024:
+            return False
     if field in ("name", "dependency", "option_dependency"):
         return all(_plausible_name(v) for v in values)
     if field == "package":  # the length first: the pattern must not run over megabytes
@@ -125,9 +144,17 @@ def check_file(file: Message, *, scan: bool) -> Tuple[List[str], List[str]]:
         if bad:  # one entry per kind: a crafted file can list millions
             soft.append(f"implausible {kind.replace('_', ' ')} names ({len(bad)}), such as {_short(bad[0])}")
     for kind in ("message_type", "enum_type", "service", "extension"):
+        count, first = 0, None
         for item in file.messages(kind):
             if not is_identifier(item.get("name")):
-                soft.append(f"invalid {kind.replace('_', ' ')} name {_short(item.get('name'))}")
+                if not count:
+                    first = item.get("name")
+                count += 1
+        label = kind.replace("_", " ")
+        if count == 1:
+            soft.append(f"invalid {label} name {_short(first)}")
+        elif count:  # one entry per kind, as above
+            soft.append(f"invalid {label} names ({count}), such as {_short(first)}")
     if not problems and not any(file.has(key) for key in CONTENT_FIELDS):
         problems.append("it has nothing but a name")
     if not problems:
@@ -230,7 +257,7 @@ def _scan(data, start: int, limit: int) -> Tuple[Message, int, int]:
         except ParseError:
             examined = field.next
             break
-        if not _plausible(spec.name, values):
+        if not _plausible(spec.name, values, message):
             examined = field.next
             break
         store(message, spec, values)

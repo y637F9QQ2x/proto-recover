@@ -215,11 +215,18 @@ class _Printer:
                     return self.clean_dotted(candidate)
         return "." + self.clean_dotted(target)
 
-    def type_ref(self, type_name: str, relative_to: str) -> str:
+    def type_ref(self, type_name: str, relative_to: str, *, types_only: bool = True) -> str:
+        """How to write a reference to a message or enum.
+
+        ``types_only`` is how protoc looks the written name up: field types
+        skip symbols that are not types (LOOKUP_TYPES), while an extendee
+        and an rpc's input and output take the first symbol of any kind
+        (LOOKUP_ALL), so a same-named field or method there shadows the type.
+        """
         target, resolved = self.target_of(type_name, relative_to)
         if not resolved:
             return self.clean_dotted(type_name) if _DOTTED_RE.match(type_name) else "." + self.clean_dotted(type_name)
-        return self.symbol_ref(target, relative_to)
+        return self.symbol_ref(target, relative_to, types_only=types_only)
 
     def field_type(self, field: Message, relative_to: str) -> Optional[int]:
         """The field's type number; a missing type is taken from what ``type_name`` resolves to."""
@@ -253,7 +260,9 @@ class _Printer:
             self.out(0)
             self.out(0, f"package {self.clean_dotted(self.package)};")
         self.imports()
-        self.option_statements(self.file.get("options"), "FileOptions", self.package, 0, blank_before=True)
+        # protoc interprets file options inside package + ".dummy": the package's own scope is searched too
+        self.option_statements(self.file.get("options"), "FileOptions", _join(self.package, "dummy"), 0,
+                               blank_before=True)
         top = {_join(self.package, str(m.get("name", ""))): m for m in self.file.messages("message_type")}
         plan = self.plan(list(self.file.messages("extension")), self.package, top)
         consumed = {body for _kind, body, _node in plan.values() if body}
@@ -886,7 +895,7 @@ class _Printer:
             if not extendee:
                 self.note(depth, "extensions without an extended message were skipped")
                 continue
-            self.out(depth, f"extend {self.type_ref(extendee, relative_to)} {{")
+            self.out(depth, f"extend {self.type_ref(extendee, relative_to, types_only=False)} {{")
             for extension in block:
                 self.field(extension, scope, depth + 1, plan, in_oneof=False)
             self.out(depth, "}")
@@ -932,8 +941,9 @@ class _Printer:
                 self.note(depth + 1, problem)
             client = "stream " if method.get("client_streaming") else ""
             server = "stream " if method.get("server_streaming") else ""
-            head = (f"rpc {self.ident(method_raw, depth + 1)}({client}{self.type_ref(inputs, method_full)}) returns "
-                    f"({server}{self.type_ref(outputs, method_full)})")
+            head = (f"rpc {self.ident(method_raw, depth + 1)}"
+                    f"({client}{self.type_ref(inputs, method_full, types_only=False)}) returns "
+                    f"({server}{self.type_ref(outputs, method_full, types_only=False)})")
             if entries:
                 self.out(depth + 1, head + " {")
                 for name, value in entries:

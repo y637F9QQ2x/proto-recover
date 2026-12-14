@@ -288,3 +288,22 @@ def test_recover_one():
     assert item.flavor == "cpp" and item.cpp_tables and item.missing == ()
     alone = recover_one(binary.image, found)
     assert alone.files[0].missing == ("fixtures/opts.proto", "fixtures/base.proto")
+
+
+def test_the_go_check_and_runtime_hints_poll_cancellation(monkeypatch):
+    # a large image without descriptors: the Go check and the runtime fingerprints search all of it
+    image = MemoryImage([Region(0x1000, b"x" * (3 << 20))])
+    nothing = RecoverOptions(filenames=False, compressed=False, symbols=False, sections=False)
+    assert analyze_image(image, options=nothing, should_cancel=lambda: False).files == ()
+    polls: list = []
+
+    def stop() -> None:
+        polls.append(1)
+        raise AnalysisCancelled("analysis cancelled")
+
+    monkeypatch.setattr(recover_module, "cancel_poll", lambda should_cancel, *args, **kwargs: stop)
+    with pytest.raises(AnalysisCancelled):
+        analyze_image(image, options=nothing, should_cancel=lambda: False)
+    assert polls
+    with pytest.raises(AnalysisCancelled):
+        recover_module.runtime_hints(image, tick=stop)

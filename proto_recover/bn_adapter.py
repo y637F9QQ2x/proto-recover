@@ -425,7 +425,9 @@ def _apply_tables(writer: _Writer, item: RecoveredFile, ptrsize: int) -> None:
         writer.symbol(table.table.address, table.symbol)
         writer.comment(table.table.address, f"{COMMENT_PREFIX} DescriptorTable of {item.name} "
                                             f"({table.table.num_messages} messages)")
-        for instance in table.instances:
+        for count, instance in enumerate(table.instances):
+            if count and count % _FLUSH_POLL == 0:  # a table can list millions of instances
+                writer.check()
             if instance.address in writer.instances_done:  # another table lists the same instance
                 continue
             writer.instances_done.add(instance.address)
@@ -450,6 +452,8 @@ def _apply_tables(writer: _Writer, item: RecoveredFile, ptrsize: int) -> None:
         writer.symbol(match.array, f"{item.go_types_label}_array")
         writer.comment(match.header, f"{COMMENT_PREFIX} goTypes of {item.name} ({len(match.entries)} types)")
         for index, (entry, _rtype, _data) in enumerate(match.entries):
+            if index and index % _FLUSH_POLL == 0:
+                writer.check()
             writer.comment(match.array + 2 * ptrsize * index, f"{COMMENT_PREFIX} goTypes[{index}]: {entry.name} "
                                                              f"({entry.kind})")
 

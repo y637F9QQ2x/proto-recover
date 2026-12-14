@@ -422,6 +422,20 @@ def test_many_descriptors_in_one_stream_write_one_bounded_comment(monkeypatch):
     assert adapter.remove_comments(view) == 1 and view.get_comment_at(address) == "mine"
 
 
+def test_cancelling_while_default_instances_are_named_stops_the_loop(monkeypatch):
+    count = 3000  # instances of one table: more than one poll of the labeling covers
+    blob = file("t.proto", package="p", syntax="proto3", messages=[message(f"M{i}") for i in range(count)])
+    view = view_from_image(cpp_table_image(blob, "t.proto", count))
+    recovery = recovery_of(view)
+    defined: list = []
+    real = view.define_user_symbol
+    monkeypatch.setattr(view, "define_user_symbol", lambda symbol: defined.append(symbol) or real(symbol))
+    summary = adapter.apply_recovery(view, recovery, cancelled=lambda: len(defined) > 10)
+    assert summary.cancelled and summary.reverted
+    assert len(defined) <= adapter._FLUSH_POLL + 10  # the loop polled; it did not name all 3000 instances first
+    assert not any(s.name.endswith("_default_instance_") for s in view.get_symbols())
+
+
 def test_cancelling_while_comments_are_written_reverts_them(monkeypatch):
     count = 1500  # more addresses than one poll of the comment writing covers
     blob = file("t.proto", package="p", syntax="proto3", messages=[message(f"M{i}") for i in range(count)])

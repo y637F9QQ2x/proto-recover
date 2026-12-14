@@ -10,7 +10,7 @@ present instead of failing silently.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, List, Sequence, Tuple
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 from .image import MemoryImage, find
 
@@ -55,16 +55,20 @@ def _label(marker: bytes) -> str:
     return text if text.isascii() and text.isprintable() else "0x" + marker.hex()
 
 
-def _present(regions: Sequence[bytes], marker: bytes) -> bool:
-    return any(find(data, marker) >= 0 for data in regions)
+def _present(regions: Sequence[bytes], marker: bytes, tick: Optional[Callable[[], None]] = None) -> bool:
+    return any(find(data, marker, tick=tick) >= 0 for data in regions)
 
 
-def runtime_hints(image: MemoryImage, extra: Iterable[bytes] = ()) -> List[Hint]:
-    """The runtimes whose fingerprints occur in ``image`` (and ``extra`` buffers such as symbol names)."""
+def runtime_hints(image: MemoryImage, extra: Iterable[bytes] = (), *,
+                  tick: Optional[Callable[[], None]] = None) -> List[Hint]:
+    """The runtimes whose fingerprints occur in ``image`` (and ``extra`` buffers such as symbol names).
+
+    ``tick`` is called between search windows (a cancellation poll that may raise).
+    """
     buffers = [region.data for region in image.regions] + list(extra)
     hints = []
     for runtime, markers, needed, explanation in RUNTIMES:
-        found = tuple(_label(m) for m in markers if _present(buffers, m))
+        found = tuple(_label(m) for m in markers if _present(buffers, m, tick))
         if len(found) >= needed:
             hints.append(Hint(runtime, found, explanation))
     return hints

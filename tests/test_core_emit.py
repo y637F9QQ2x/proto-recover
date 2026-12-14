@@ -460,3 +460,29 @@ def test_editions_group_fields_and_proto3_extensions():
 def test_note_comments_start_with_the_marker():
     rendered = render(file("a.proto", syntax="editions", edition=7))
     assert rendered.text.splitlines()[0].startswith(COMMENT)
+
+
+def test_extendee_and_rpc_types_are_written_for_protocs_lookup_of_any_symbol():
+    # protoc resolves an extendee and an rpc's types with LOOKUP_ALL: the field Holder.Base and the method
+    # S.Ping shadow the messages of those names, so the short names would not compile
+    data = file("a.proto", package="pkg", messages=[
+        message("Ping"), message("Pong"), message("Base", ranges=[(100, 200)]),
+        message("Holder", [field("Base", 1, INT32, OPTIONAL)],
+                extensions=[field("ext", 100, INT32, OPTIONAL, extendee=".pkg.Base")])],
+        services=[service("S", [method("Ping", ".pkg.Ping", ".pkg.Pong")])])
+    text = render(data).text
+    assert "  extend pkg.Base {" in text and "extend Base {" not in text
+    assert "rpc Ping(pkg.Ping) returns (Pong);" in text
+
+
+def test_file_options_are_written_for_the_package_scope():
+    # protoc interprets file options inside package + ".dummy": the message a.b.a shadows the package a
+    opts = file("opts.proto", package="a", extensions=[
+        field("opt", 50000, INT32, OPTIONAL, extendee=".google.protobuf.FileOptions")])
+    main = file("main.proto", package="a.b", deps=["opts.proto"], options=varint_field(50000, 7),
+                messages=[message("a", [field("x", 1, INT32, OPTIONAL)])])
+    text = render(main, opts).text
+    assert "option (.a.opt) = 7;" in text and "option (a.opt)" not in text
+    plain = file("main.proto", package="a.b", deps=["opts.proto"], options=varint_field(50000, 7),
+                 messages=[message("m", [field("x", 1, INT32, OPTIONAL)])])
+    assert "option (a.opt) = 7;" in render(plain, opts).text
