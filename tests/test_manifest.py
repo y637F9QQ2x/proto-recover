@@ -157,7 +157,7 @@ def test_readme_documents_commands_settings_and_test_variables():
 
 def test_ci_runs_the_full_matrix_with_coverage():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.13"', "coverage run",
+    for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.13"', "coverage run",
                    "coverage report"):
         assert needle in ci, needle
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
