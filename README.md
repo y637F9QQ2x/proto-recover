@@ -69,8 +69,11 @@ logger.
   headers and descriptors are skipped with an error, and memory and work
   stay proportional to the input: file headers cannot map a file's data
   many times over, a blob whose names would cost far more than its own size
-  is rejected, and a name lookup costs the length of the names, not that
-  times the nesting depth. A search whose rejected candidates use up a
+  is rejected, a name lookup costs the length of the names, not that
+  times the nesting depth, and the `.proto` text of one descriptor is capped
+  in proportion to its size (a crafted descriptor that refers to one long
+  name thousands of times ends with a `// [proto-recover] output truncated`
+  comment). A search whose rejected candidates use up a
   decoding budget stops and says so in the report's warnings, and so do the
   run-wide caps on decompressed output, decoded descriptors and named
   default instances; ordinary binaries stay far below them.
@@ -112,6 +115,18 @@ Notes:
   registered under (gogo protobuf registers `gogo.proto`, imported as
   `github.com/gogo/protobuf/gogoproto/gogo.proto`) is written at the path its
   importers use, so the imports resolve.
+- Names come from the binary, so each is made a safe relative path: `\`
+  separates components like `/`, empty and `.` components are dropped (so
+  `/abs/x.proto` is written as `abs/x.proto`), characters Windows rejects
+  and control characters become `_` (so `C:/x.proto` is written as
+  `C_/x.proto`), trailing spaces and dots are removed, and a reserved device
+  name gets a `_` prefix (`con.proto` is written as `_con.proto`). Only a
+  name with a component made only of spaces and dots other than `.` (such
+  as `..`), no component at all, more than 200 characters once cleaned, or a
+  component longer than 255 UTF-8 bytes (which Linux and macOS file systems
+  refuse) is written as `_renamed/file_<n>.proto` instead. Further files of
+  one name go to `_conflicts/<address>/` (`_conflicts/<address>_1/` and so
+  on when several share one compressed stream).
 - The descriptor set works directly with protoc, for example
   `protoc --decode=pkg.Message --descriptor_set_in=descriptor_set.binpb < message.bin`.
 
@@ -160,6 +175,10 @@ for item in export_plan(recovery):
 - Options a code generator added to a descriptor without the import that
   defines them (gogo protobuf's vanity options), and custom options whose
   definition is not in the binary, become comments.
+- A custom option is printed with at most 10,000 values, and a packed
+  repeated field inside an option's message value with at most 10,000
+  values per encoded record; a `// [proto-recover]` comment says what was
+  left out.
 - The C++ lite runtime, nanopb, protobuf-c, prost and Swift/Objective-C
   protobuf code embed no descriptors; the report names them instead.
 - Default instances are named only when the table's message count matches
@@ -228,6 +247,7 @@ variable turns them on:
 | `PROTO_RECOVER_PROTOC_INCLUDE` | protoc's include directory for that test (default: `include` next to the directory that holds `protoc`). |
 | `PROTO_RECOVER_SAMPLES` | A directory: analyzes every binary below it. |
 | `PROTO_RECOVER_REAL_BINARIES` | `1`: also analyzes programs commonly installed on developer machines (Docker Desktop's tools). |
+| `PROTO_RECOVER_PERF` | `1`: also checks the time bounds of the hostile-input and fuzz tests (off by default because shared CI runners are slow; the work caps are checked by counts either way). |
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stub with its sources (the usual install locations are tried without it). |
 
 ## License

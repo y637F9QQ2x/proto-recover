@@ -94,7 +94,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.3"
+    assert VERSION_RE.match(version) and version == "1.0.4"
     from proto_recover import __version__
 
     assert __version__ == version
@@ -160,5 +160,11 @@ def test_ci_runs_the_full_matrix_with_coverage():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.13"', "coverage run",
                    "coverage report"):
         assert needle in ci, needle
+    # the 2-OS matrix on every supported Python; macOS runners are scarce and get cancelled under load
+    for version in ("3.10", "3.11", "3.12", "3.13"):
+        assert f'"{version}"' in ci, version
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci and "fail-fast: false" in ci
+    assert "macos" not in ci.lower()
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release

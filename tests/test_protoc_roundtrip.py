@@ -18,9 +18,10 @@ from pathlib import Path
 import pytest
 
 from proto_recover.core.descriptor import default_json_name, parse_descriptor_set
+from proto_recover.core.image import MemoryImage, Region
 from proto_recover.core.recover import analyze_image, export_plan
 
-from protofixtures import BINARIES, loaded
+from protofixtures import BINARIES, field, file, loaded, message
 
 PROTOC = os.environ.get("PROTO_RECOVER_PROTOC")
 pytestmark = pytest.mark.skipif(not PROTOC, reason="opt-in: set PROTO_RECOVER_PROTOC to a protoc executable")
@@ -71,3 +72,43 @@ def test_recovered_files_compile_to_the_same_descriptors(key, short, tmp_path):
     for item in complete:
         original = recovery.file(item.name).file
         assert _normalized(rebuilt[item.name].to_dict()) == _normalized(original.to_dict()), item.name
+
+
+def test_extension_groups_compile_back_in_their_recorded_order(tmp_path):
+    """Extension group bodies sit where their extend blocks stood: message_type and nested_type keep their order."""
+    group, int32 = 10, 5
+    blob = file("g.proto", package="p", messages=[
+        message("Foo", ranges=[(100, 200)]), message("A"), message("ExtGroup", [field("x", 1, int32)]),
+        message("B"), message("M", [field("a", 1, int32)], nested=[
+            message("N"), message("Inner", [field("y", 1, int32)]), message("P")],
+            extensions=[field("inner", 101, group, 1, ".p.M.Inner", extendee=".p.Foo")])],
+        extensions=[field("extgroup", 100, group, 1, ".p.ExtGroup", extendee=".p.Foo")])
+    recovery = analyze_image(MemoryImage([Region(0x1000, bytes(8) + blob + bytes(8))]))
+    [item] = export_plan(recovery)
+    (tmp_path / "g.proto").write_text(item.text, encoding="utf-8")
+    out = tmp_path / "g.binpb"
+    result = subprocess.run([PROTOC, f"-I{tmp_path}", f"--descriptor_set_out={out}", "g.proto"], capture_output=True,
+                            text=True, cwd=tmp_path, timeout=120)
+    assert result.returncode == 0, result.stderr
+    [rebuilt] = parse_descriptor_set(out.read_bytes())
+    assert _normalized(rebuilt.file.to_dict()) == _normalized(recovery.files[0].file.to_dict())
+
+
+def test_fields_that_share_one_map_entry_compile_as_maps_of_their_own(tmp_path):
+    """Only a crafted descriptor lets two map fields share an entry: each is written as a map, which protoc accepts."""
+    string, int32, message_type, repeated = 9, 5, 11, 3
+    entry = message("EEntry", [field("key", 1, string), field("value", 2, int32)], options=b"\x38\x01")  # map_entry
+    blob = file("c.proto", messages=[message("M", [field("e", 1, message_type, repeated, ".M.EEntry"),
+                                                   field("other", 7, message_type, repeated, ".M.EEntry")],
+                                             nested=[entry])])
+    recovery = analyze_image(MemoryImage([Region(0x1000, bytes(8) + blob + bytes(8))]))
+    [item] = export_plan(recovery)
+    assert "field 'other' uses the map entry M.EEntry of an earlier field" in item.text
+    (tmp_path / "c.proto").write_text(item.text, encoding="utf-8")
+    out = tmp_path / "c.binpb"
+    result = subprocess.run([PROTOC, f"-I{tmp_path}", f"--descriptor_set_out={out}", "c.proto"], capture_output=True,
+                            text=True, cwd=tmp_path, timeout=120)
+    assert result.returncode == 0, result.stderr
+    [rebuilt] = parse_descriptor_set(out.read_bytes())
+    [outer] = rebuilt.file.messages("message_type")
+    assert [nested.get("name") for nested in outer.messages("nested_type")] == ["EEntry", "OtherEntry"]

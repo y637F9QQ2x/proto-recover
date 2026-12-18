@@ -6,6 +6,12 @@ link-time addresses, applies ELF ``RELATIVE`` relocations with explicit
 addends (position-independent executables keep pointers there), lists the
 sections and reads the symbol tables (ELF, PE/COFF and Mach-O).  Anything
 else is mapped as one raw region at address 0.
+
+Tables and string tables are read in place (no copy of a table for each
+header that names it), and the names read from one file are capped in all
+(:data:`MIN_NAME_CHARS`, or :data:`MAX_MAPPING_FACTOR` characters per byte
+of the file): thousands of headers can name one table whose symbols all
+point at one long name.
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ import bisect
 import struct
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from .errors import ParseError
 from .image import MemoryImage, Region, SectionHint, SymbolHint
@@ -32,6 +38,9 @@ MAX_HEADERS = 4096
 MAX_SYMBOLS = 2_000_000
 #: Longest symbol or section name read from a string table.
 MAX_STRING = 8192
+#: Characters of symbol and section names read from one file at least; a larger file may read
+#: :data:`MAX_MAPPING_FACTOR` characters per byte of it.  Past that no more symbols are read.
+MIN_NAME_CHARS = 1 << 24
 _SEGMENT = Tuple[int, bytearray, str, int]
 _ELF_MACHINES = MappingProxyType({3: "x86", 8: "mips", 20: "ppc", 21: "ppc64", 40: "armv7", 62: "x86_64",
                                   183: "aarch64", 243: "riscv"})
@@ -60,19 +69,38 @@ def _unpack(fmt: str, data: bytes, offset: int) -> tuple:
         raise ParseError(f"truncated header ({fmt})", offset) from None
 
 
-def _chunk(data: bytes, offset: int, size: int) -> bytes:
+def _span(data: bytes, offset: int, size: int) -> Tuple[int, int]:
+    """``(start, end)`` of the part of the file range ``offset``, ``size`` inside the file (nothing is copied)."""
     if offset < 0 or size < 0 or offset > len(data):
         raise ParseError("file range is outside the file", offset)
-    return data[offset:offset + size]
+    return offset, min(len(data), offset + size)
 
 
-def _cstr(table: bytes, offset: int) -> str:
-    """The NUL-terminated string at ``offset`` (at most :data:`MAX_STRING` bytes of it)."""
-    if not 0 <= offset < len(table):
+def _chunk(data: bytes, offset: int, size: int) -> bytes:
+    start, end = _span(data, offset, size)
+    return data[start:end]
+
+
+class _Strings:
+    """A string table: a range of the file, read in place (``data[start:end]`` is never copied)."""
+
+    __slots__ = ("data", "start", "end")
+
+    def __init__(self, data: bytes, offset: int = 0, size: Optional[int] = None) -> None:
+        self.data = data
+        self.start, self.end = _span(data, offset, len(data) - offset if size is None else size)
+
+
+def _cstr(table: Union[bytes, _Strings], offset: int) -> str:
+    """The NUL-terminated string at ``offset`` of a string table (at most :data:`MAX_STRING` bytes of it)."""
+    if not isinstance(table, _Strings):
+        table = _Strings(table)
+    if not 0 <= offset < table.end - table.start:
         return ""
-    stop = min(len(table), offset + MAX_STRING)
-    end = table.find(b"\x00", offset, stop)
-    return table[offset:end if end >= 0 else stop].decode("utf-8", "replace")
+    pos = table.start + offset
+    stop = min(table.end, pos + MAX_STRING)
+    end = table.data.find(b"\x00", pos, stop)
+    return table.data[pos:end if end >= 0 else stop].decode("utf-8", "replace")
 
 
 class _Budget:
@@ -87,6 +115,8 @@ class _Budget:
         self.data_left = max(MAX_MAPPING_FACTOR * size, 1 << 20)
         self.fill_left = MAX_TOTAL_FILL
         self.symbols_left = MAX_SYMBOLS
+        #: Characters of names that may still be read (see :meth:`name`).
+        self.names_left = max(MAX_MAPPING_FACTOR * size, MIN_NAME_CHARS)
 
     def body(self, data: bytes, offset: int, size: int, memsize: int) -> bytearray:
         """``size`` file bytes at ``offset``, zero-filled up to ``memsize`` (the fill is capped, not refused)."""
@@ -105,6 +135,25 @@ class _Budget:
         allowed = max(0, min(wanted, self.symbols_left))
         self.symbols_left -= allowed
         return allowed
+
+    def name(self, table: _Strings, offset: int) -> Optional[str]:
+        """:func:`_cstr`, charged to the names budget: ``None`` once a name does not fit (stop reading then)."""
+        if self.names_left <= 0:
+            return None
+        text = _cstr(table, offset)
+        if len(text) > self.names_left:
+            self.names_left = 0
+            return None
+        self.names_left -= len(text)
+        return text
+
+    def short_name(self, raw: bytes) -> Optional[str]:
+        """A name stored in a header field (eight bytes at most), charged like :meth:`name`."""
+        if self.names_left <= 0:
+            return None
+        text = raw.rstrip(b"\x00").decode("utf-8", "replace")
+        self.names_left -= len(text)
+        return text
 
 
 def _kept(segments: List[_SEGMENT]) -> List[_SEGMENT]:
@@ -167,7 +216,7 @@ def load_elf(data: bytes) -> LoadedBinary:
             continue
         body = budget.body(data, p_offset, min(p_filesz, p_memsz), p_memsz)
         segments.append((p_vaddr, body, f"segment {index}", p_flags))
-    sections = _elf_sections(data, e, is64, shoff, shentsize, shnum, shstrndx)
+    sections = _elf_sections(data, e, is64, shoff, shentsize, shnum, shstrndx, budget)
     if not segments:  # a relocatable object: lay the allocated sections out one after another
         sections, segments = _layout_object(data, sections, budget)
     segments = _kept(segments)
@@ -182,7 +231,7 @@ def load_elf(data: bytes) -> LoadedBinary:
 
 
 def _elf_sections(data: bytes, e: str, is64: bool, shoff: int, shentsize: int, shnum: int,
-                  shstrndx: int) -> List[Dict[str, int]]:
+                  shstrndx: int, budget: _Budget) -> List[Dict[str, int]]:
     sections: List[Dict] = []
     if not shoff:
         return sections
@@ -196,12 +245,12 @@ def _elf_sections(data: bytes, e: str, is64: bool, shoff: int, shentsize: int, s
             name, s_type, flags, addr, off, size, link, info, _align, entsize = _unpack(e + "IIIIIIIIII", data, offset)
         sections.append({"name_offset": name, "type": s_type, "flags": flags, "addr": addr, "offset": off,
                          "size": size, "link": link, "info": info, "entsize": entsize, "index": index})
-    names = b""
+    names = _Strings(b"")
     if 0 < shstrndx < len(sections):
         table = sections[shstrndx]
-        names = _chunk(data, table["offset"], table["size"])
+        names = _Strings(data, table["offset"], table["size"])
     for section in sections:
-        section["name"] = _cstr(names, section["name_offset"])  # type: ignore[assignment]
+        section["name"] = budget.name(names, section["name_offset"]) or ""  # type: ignore[assignment]
     return sections
 
 
@@ -240,12 +289,16 @@ def _elf_relocate(data: bytes, e: str, is64: bool, machine: int, sections: List[
     entry = struct.Struct(e + ("QQq" if is64 else "IIi"))
     pack = (e + ("Q" if is64 else "I"))
     starts = [segment[0] for segment in segments]
+    done: Set[Tuple[int, int]] = set()  # tables applied already (another header naming one changes nothing)
     for section in sections:
         if section["type"] != 4 or not section["size"]:  # SHT_RELA
             continue
-        table = _chunk(data, section["offset"], section["size"])
-        for index in range(budget.symbols(len(table) // entry.size)):
-            r_offset, r_info, addend = entry.unpack_from(table, index * entry.size)
+        start, end = _span(data, section["offset"], section["size"])
+        if (start, end) in done:
+            continue
+        done.add((start, end))
+        for index in range(budget.symbols((end - start) // entry.size)):
+            r_offset, r_info, addend = entry.unpack_from(data, start + index * entry.size)
             if (r_info & 0xFFFFFFFF if is64 else r_info & 0xFF) == relative:
                 _write(segments, starts, r_offset, struct.pack(pack, addend & ((1 << (8 * ptrsize)) - 1)))
 
@@ -257,11 +310,11 @@ def _elf_symbols(data: bytes, e: str, is64: bool, sections: List[Dict], relocata
     for section in sections:
         if section["type"] not in (2, 11) or not 0 <= section["link"] < len(sections):
             continue
-        table = _chunk(data, section["offset"], section["size"])
+        start, end = _span(data, section["offset"], section["size"])
         strtab_section = sections[section["link"]]
-        strings = _chunk(data, strtab_section["offset"], strtab_section["size"])
-        for index in range(1, 1 + budget.symbols(len(table) // entry.size - 1)):
-            fields = entry.unpack_from(table, index * entry.size)
+        strings = _Strings(data, strtab_section["offset"], strtab_section["size"])
+        for index in range(1, 1 + budget.symbols((end - start) // entry.size - 1)):
+            fields = entry.unpack_from(data, start + index * entry.size)
             if is64:
                 name, _info, _other, shndx, value, size = fields
             else:
@@ -270,7 +323,9 @@ def _elf_symbols(data: bytes, e: str, is64: bool, sections: List[Dict], relocata
                 continue
             if relocatable and shndx < len(sections):
                 value += sections[shndx]["addr"]
-            text = _cstr(strings, name)
+            text = budget.name(strings, name)
+            if text is None:
+                return tuple(symbols)  # the names budget is spent
             if text:
                 symbols.append(SymbolHint(text, value, size))
     return tuple(symbols)
@@ -297,12 +352,12 @@ def load_pe(data: bytes) -> LoadedBinary:
     else:
         raise ParseError("unknown PE optional header", optional)
     (header_size,) = _unpack("<I", data, optional + 60)
-    strings = b""
+    strings = _Strings(b"")
     if symtab and nsymbols:
         string_offset = symtab + nsymbols * 18
         if string_offset + 4 <= len(data):
             (string_size,) = _unpack("<I", data, string_offset)
-            strings = _chunk(data, string_offset, max(0, min(string_size, len(data) - string_offset)))
+            strings = _Strings(data, string_offset, max(0, min(string_size, len(data) - string_offset)))
     budget = _Budget(len(data))
     regions = [Region(image_base, bytes(budget.body(data, 0, min(header_size, len(data)), 0)), "headers")]
     hints = []
@@ -314,7 +369,7 @@ def load_pe(data: bytes) -> LoadedBinary:
         name = raw_name.rstrip(b"\x00").decode("utf-8", "replace")
         digits = name[1:]
         if name.startswith("/") and digits.isascii() and digits.isdigit():  # "/123": a long name in the strings
-            name = _cstr(strings, int(digits)) or name
+            name = budget.name(strings, int(digits)) or name
         size = vsize or raw_size
         body = bytes(budget.body(data, raw_ptr, min(raw_size, size) if raw_ptr else 0, size))
         start = image_base + va
@@ -322,13 +377,13 @@ def load_pe(data: bytes) -> LoadedBinary:
         regions.append(Region(start, body, name, bool(flags & 0x40000000), bool(flags & 0x80000000),
                               bool(flags & 0x20000000)))
         hints.append(SectionHint(name, start, start + size))
-    symbols = _coff_symbols(data, symtab, nsymbols, strings, section_starts)
+    symbols = _coff_symbols(data, symtab, nsymbols, strings, section_starts, budget)
     return LoadedBinary(MemoryImage(regions, ptrsize=ptrsize), tuple(hints), symbols, "pe",
                         _PE_MACHINES.get(machine, f"pe-{machine:#x}"))
 
 
-def _coff_symbols(data: bytes, symtab: int, count: int, strings: bytes,
-                  section_starts: Dict[int, int]) -> Tuple[SymbolHint, ...]:
+def _coff_symbols(data: bytes, symtab: int, count: int, strings: _Strings, section_starts: Dict[int, int],
+                  budget: _Budget) -> Tuple[SymbolHint, ...]:
     symbols: List[SymbolHint] = []
     index = 0
     while symtab and index < min(count, MAX_SYMBOLS):
@@ -337,9 +392,11 @@ def _coff_symbols(data: bytes, symtab: int, count: int, strings: bytes,
             break
         raw_name, value, section, _type, _storage, aux = struct.unpack_from("<8sIhHBB", data, offset)
         if raw_name[:4] == b"\x00\x00\x00\x00":
-            name = _cstr(strings, struct.unpack_from("<I", raw_name, 4)[0])
+            name = budget.name(strings, struct.unpack_from("<I", raw_name, 4)[0])
         else:
-            name = raw_name.rstrip(b"\x00").decode("utf-8", "replace")
+            name = budget.short_name(raw_name)
+        if name is None:
+            break  # the names budget is spent
         if section > 0 and section in section_starts and name:
             symbols.append(SymbolHint(name, section_starts[section] + value))
         index += 1 + aux
@@ -394,7 +451,7 @@ def load_macho(data: bytes, arch: Optional[str] = None) -> LoadedBinary:
             regions += self_regions
             hints += self_hints
         elif cmd == 0x2 and symbols is None:  # a file has one symbol table
-            symbols = _macho_symbols(data, e, offset, is64)
+            symbols = _macho_symbols(data, e, offset, is64, budget)
         offset += size
     return LoadedBinary(MemoryImage(regions, ptrsize=8 if is64 else 4, big_endian=e == ">"), tuple(hints),
                         symbols or (), "macho", _MACHO_CPUS.get(cpu & 0xFFFFFFFF, f"macho-{cpu:#x}"))
@@ -427,17 +484,19 @@ def _macho_segment(data: bytes, e: str, offset: int, command_size: int, is64: bo
     return regions, hints
 
 
-def _macho_symbols(data: bytes, e: str, offset: int, is64: bool) -> Tuple[SymbolHint, ...]:
+def _macho_symbols(data: bytes, e: str, offset: int, is64: bool, budget: _Budget) -> Tuple[SymbolHint, ...]:
     _cmd, _size, symoff, nsyms, stroff, strsize = _unpack(e + "IIIIII", data, offset)
-    strings = _chunk(data, stroff, strsize)
+    strings = _Strings(data, stroff, strsize)
     entry = struct.Struct(e + ("IBBHQ" if is64 else "IBBHI"))
-    table = _chunk(data, symoff, min(nsyms, MAX_SYMBOLS) * entry.size)
+    start, end = _span(data, symoff, min(nsyms, MAX_SYMBOLS) * entry.size)
     symbols = []
-    for index in range(len(table) // entry.size):
-        strx, n_type, _sect, _desc, value = entry.unpack_from(table, index * entry.size)
+    for index in range((end - start) // entry.size):
+        strx, n_type, _sect, _desc, value = entry.unpack_from(data, start + index * entry.size)
         if n_type & 0xE0 or (n_type & 0x0E) != 0x0E:
             continue  # debugging entries and symbols that are not defined in a section
-        name = _cstr(strings, strx)
+        name = budget.name(strings, strx)
+        if name is None:
+            break  # the names budget is spent
         if name:
             symbols.append(SymbolHint(name, value))
     return tuple(symbols)

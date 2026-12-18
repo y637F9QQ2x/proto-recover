@@ -34,6 +34,8 @@ SETTINGS_GROUP = "proto_recover"
 CACHE_KEY = "proto_recover.analysis"
 DESCRIPTOR_SET_NAME = "descriptor_set.binpb"
 JSON_NAME = "proto-recover.json"
+#: Files written between two cancellation polls (and progress updates) of Recover .proto Files.
+WRITE_BATCH = 64
 
 _REGISTERED = False
 _RUNNING: Set[object] = set()
@@ -136,9 +138,22 @@ class Options:
         return RecoverOptions(filenames=self.scan_names, compressed=self.scan_compressed, tables=self.label_tables)
 
 
+def _leaf(raw: object) -> str:
+    return str(raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+
+
 def _file_name(bv) -> str:
-    raw = str(getattr(getattr(bv, "file", None), "filename", "") or "view")
-    return raw.replace("\\", "/").rsplit("/", 1)[-1] or "view"
+    """The name the view is shown under (``FileMetadata.display_name``), else the leaf of its file's path.
+
+    ``filename`` is the physical path: for a library opened from inside an
+    archive it names the archive, and for a project file the staged copy.
+    """
+    metadata = getattr(bv, "file", None)
+    try:
+        shown = _leaf(getattr(metadata, "display_name", ""))  # a core call: it may fail
+    except Exception:
+        shown = ""
+    return shown or _leaf(getattr(metadata, "filename", "")) or "view"
 
 
 def _title(bv) -> str:
@@ -224,6 +239,11 @@ class _Task(bn.BackgroundTaskThread):
 
     def _cancelled(self) -> bool:
         return bool(self.cancelled)
+
+    def _check(self, what: str) -> None:
+        """Raise :class:`AnalysisCancelled` when the user cancelled (before ``what``)."""
+        if self._cancelled():
+            raise AnalysisCancelled(f"cancelled before {what}")
 
     def run(self) -> None:
         try:
@@ -314,25 +334,49 @@ class RecoverTask(_Task):
         self.completed = True
 
     def _write(self, recovery: Recovery, directory: Path) -> List[str]:
+        """Render and write the files, polling cancellation between the steps and every :data:`WRITE_BATCH` files."""
         reserved = (DESCRIPTOR_SET_NAME, JSON_NAME) if self.options.write_extras else ()
+        self._progress("Rendering .proto files")
         plan = export_plan(recovery, short_names=self.options.short_type_names,
                            include_well_known=self.options.export_well_known, source=_file_name(self.bv),
                            reserved=reserved, should_cancel=self._cancelled)
         outputs: List[Tuple[str, bytes]] = [(item.path, item.text.encode("utf-8")) for item in plan]
         if self.options.write_extras:
+            self._check("writing the descriptor set")
+            self._progress("Writing the descriptor set")
             outputs.append((DESCRIPTOR_SET_NAME, descriptor_set(recovery)))
-            outputs.append((JSON_NAME, (json.dumps(export_json(recovery), indent=1, ensure_ascii=False) + "\n")
-                            .encode("utf-8")))
-        return write_files(directory, outputs)
+            self._check("writing the JSON export")
+            self._progress("Writing the JSON export")
+            outputs.append((JSON_NAME, json_bytes(recovery)))
+        if _root(directory) is None:
+            return []
+        written: List[str] = []
+        for start in range(0, len(outputs), WRITE_BATCH):
+            self._check("writing the remaining files")
+            self._progress(f"Writing files ({start}/{len(outputs)})")
+            written += write_files(directory, outputs[start:start + WRITE_BATCH])
+        return written
+
+
+def json_bytes(recovery: Recovery) -> bytes:
+    """The JSON export of ``recovery`` as UTF-8."""
+    return (json.dumps(export_json(recovery), indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _root(directory: Path) -> Optional[Path]:
+    """``directory`` resolved, or ``None`` (logged) when the name cannot be used."""
+    try:
+        return directory.resolve()
+    except (OSError, RuntimeError) as exc:  # an unusable directory name
+        adapter.log("error", f"could not use the directory {directory}: {exc}")
+        return None
 
 
 def write_files(directory: Path, outputs: List[Tuple[str, bytes]]) -> List[str]:
     """Write ``(relative path, bytes)`` below ``directory``; returns the paths written (errors are logged)."""
-    written = []
-    try:
-        root = directory.resolve()
-    except (OSError, RuntimeError) as exc:  # an unusable directory name
-        adapter.log("error", f"could not use the directory {directory}: {exc}")
+    written: List[str] = []
+    root = _root(directory)
+    if root is None:
         return written
     for relative, data in outputs:
         try:
@@ -366,10 +410,14 @@ class ExportTask(_Task):
                     level="warn")
             return
         target = Path(self.path)
+        self._check("exporting")
         if target.suffix.lower() == ".json":
-            data = (json.dumps(export_json(recovery), indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+            self._progress("Writing the JSON export")
+            data = json_bytes(recovery)
         else:
+            self._progress("Writing the descriptor set")
             data = descriptor_set(recovery)
+        self._check("writing the export")
         try:
             target.write_bytes(data)
         except OSError as exc:

@@ -65,7 +65,7 @@ CLASS_ATTRIBUTES = {
     ("binaryview.py", "Segment"): ["start", "end", "data_length", "readable", "writable", "executable"],
     ("binaryview.py", "Section"): ["name", "start", "end"],
     ("function.py", "Function"): ["comments"],
-    ("filemetadata.py", "FileMetadata"): ["filename", "session_id"],
+    ("filemetadata.py", "FileMetadata"): ["filename", "session_id", "display_name"],
     ("binaryview.py", "CoreDataVariable"): ["type", "address", "auto_discovered"],
     ("types.py", "CoreSymbol"): ["name", "raw_name", "address"],
     ("plugin.py", "BackgroundTask"): ["progress", "cancelled"],

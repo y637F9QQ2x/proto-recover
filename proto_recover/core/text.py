@@ -16,8 +16,12 @@ _NOT_IDENT = re.compile(r"[^A-Za-z0-9_]")
 
 
 def quote(value: Union[str, bytes]) -> str:
-    """A double-quoted ``.proto`` string literal of ``value`` (non-printable and non-ASCII bytes as octal escapes)."""
-    data = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+    """A double-quoted ``.proto`` string literal of ``value`` (non-printable and non-ASCII bytes as octal escapes).
+
+    A string decoded with ``surrogateescape`` (text that was not valid UTF-8)
+    is written as its original bytes.
+    """
+    data = value.encode("utf-8", "surrogateescape") if isinstance(value, str) else bytes(value)
     out = ['"']
     for byte in data:
         if byte == 0x22:
@@ -46,7 +50,7 @@ def c_unescape(text: str) -> Optional[bytes]:
     while index < length:
         char = text[index]
         if char != "\\":
-            out += char.encode("utf-8")
+            out += char.encode("utf-8", "surrogateescape")  # text that was not UTF-8 gives its bytes back
             index += 1
             continue
         index += 1
@@ -106,8 +110,9 @@ def format_float32(value: float) -> str:
 
 
 def comment_safe(text: str) -> str:
-    """``text`` on one line, safe inside a ``//`` comment (control characters escaped)."""
-    return "".join(c if 0x20 <= ord(c) != 0x7F else f"\\x{ord(c):02x}" for c in text)
+    """``text`` on one line, safe inside a ``//`` comment (control characters and lone surrogates escaped)."""
+    return "".join(c if 0x20 <= ord(c) != 0x7F and not 0xD800 <= ord(c) <= 0xDFFF else f"\\x{ord(c):02x}"
+                   for c in text)
 
 
 def sanitize_identifier(name: str) -> str:

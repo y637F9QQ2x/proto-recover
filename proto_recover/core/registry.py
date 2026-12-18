@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
+from typing import Container, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import schema
 from .descriptor import name_load
 from .message import Message
 
 __all__ = [
-    "AGGREGATES", "ENUM", "ENUM_VALUE", "EXTENSION", "FIELD", "MAX_CONFLICTS", "MAX_NAME_CHARS", "MESSAGE", "METHOD",
-    "ONEOF", "PACKAGE", "SERVICE", "TYPES", "Registry", "Symbol",
+    "AGGREGATES", "ENUM", "ENUM_VALUE", "EXTENSION", "FIELD", "MAX_CONFLICTS", "MAX_EXTENSION_CANDIDATES",
+    "MAX_NAME_CHARS", "MAX_VISIBILITY_STEPS", "MESSAGE", "METHOD", "ONEOF", "PACKAGE", "SERVICE", "TYPES", "Registry",
+    "Symbol", "Visibility",
 ]
 
 #: Most characters of full names one registry indexes; files beyond that are listed in ``conflicts`` and left out.
 MAX_NAME_CHARS = 1 << 28
 #: Most conflicts listed (each becomes a log line and a report line; crafted input can define millions).
 MAX_CONFLICTS = 1000
+#: Imports that the visibility walks of one registry follow in all (each step lists what importing one file
+#: brings into view).  Real import graphs take a few steps per file; a crafted chain of thousands of public
+#: imports, each file of which asks, would otherwise cost the square of its length.  Past the limit a walk
+#: keeps the files it reached without following their imports further.  Each file's walk is charged once
+#: while the registry's files stay the same (adding a file starts the walks and the budget over): a later
+#: walk of it (the next render of the same recovery) takes the same steps again without charging them, so it
+#: reaches the same files and the printed text does not depend on earlier renders.
+MAX_VISIBILITY_STEPS = 1 << 22
+#: Extensions of one (extendee, number) tried for one that a file can see (crafted input can define
+#: thousands); past these the first definition is taken.
+MAX_EXTENSION_CANDIDATES = 256
 
 PACKAGE = "package"
 MESSAGE = "message"
@@ -94,8 +106,17 @@ class Registry:
         self.files: Dict[str, Message] = {}
         self.symbols: Dict[str, Symbol] = {}
         self.conflicts: List[str] = []
-        self._extensions: Optional[Dict[Tuple[str, int], Symbol]] = None
+        self._extensions: Optional[Dict[Tuple[str, int], List[Symbol]]] = None
+        self._first_extensions: Optional[Dict[Tuple[str, int], Symbol]] = None
         self._aliases: Dict[str, Optional[str]] = {}
+        #: What importing a file brings into view besides itself (see :meth:`_exports`), remembered per name.
+        self._exported: Dict[str, Tuple[str, ...]] = {}
+        #: Steps each visibility walk took when it was first made, by (file name, imports) (see :meth:`_walk`).
+        self._walk_steps: Dict[Tuple[str, Tuple[str, ...]], int] = {}
+        self._steps_left = MAX_VISIBILITY_STEPS
+        self._walk_cut_noted = False
+        #: How many times :meth:`_exports` listed a file's exports (once per file while no file is added).
+        self.export_lists = 0
         #: Recovered names by a hash of their "/" components folded from the last one, with their component
         #: count (built when an import path is first looked up), and the most components of any name.
         self._suffixes: Optional[Dict[int, List[Tuple[str, int]]]] = None
@@ -152,7 +173,11 @@ class Registry:
         self._chars += load
         self.files[name] = file
         self._extensions = None
+        self._first_extensions = None
         self._aliases = {}
+        self._exported = {}
+        self._walk_steps = {}  # what a walk reaches can change with the new file: they start over, as does the budget
+        self._steps_left = MAX_VISIBILITY_STEPS
         self._suffixes = None
         self._last_scopes = ("", [])
         package = str(file.get("package", ""))
@@ -281,10 +306,10 @@ class Registry:
         symbol = self.resolve(type_name, relative_to, types_only=True)
         return symbol if symbol is not None and symbol.kind in TYPES else None
 
-    def extensions(self) -> Dict[Tuple[str, int], Symbol]:
-        """``(extendee full name, number) -> extension`` for every extension of the recovered files."""
+    def _extension_lists(self) -> Dict[Tuple[str, int], List[Symbol]]:
+        """``(extendee full name, number) -> extensions`` in registry order (several files can define one)."""
         if self._extensions is None:
-            table: Dict[Tuple[str, int], Symbol] = {}
+            table: Dict[Tuple[str, int], List[Symbol]] = {}
             for symbol in self.symbols.values():
                 if symbol.kind != EXTENSION or symbol.node is None:
                     continue
@@ -294,12 +319,33 @@ class Registry:
                     continue
                 target = self.resolve(extendee, symbol.full_name, types_only=True)
                 key = (target.full_name if target is not None else extendee.lstrip("."), number)
-                table.setdefault(key, symbol)
+                table.setdefault(key, []).append(symbol)
             self._extensions = table
         return self._extensions
 
-    def extension(self, extendee: str, number: int) -> Optional[Symbol]:
-        return self.extensions().get((extendee.lstrip("."), number))
+    def extensions(self) -> Dict[Tuple[str, int], Symbol]:
+        """``(extendee full name, number) -> extension`` for every extension of the recovered files (the first
+        definition of each)."""
+        if self._first_extensions is None:
+            self._first_extensions = {key: symbols[0] for key, symbols in self._extension_lists().items()}
+        return self._first_extensions
+
+    def extension(self, extendee: str, number: int, visible: Optional[Container[str]] = None) -> Optional[Symbol]:
+        """The extension ``number`` of ``extendee``.
+
+        With ``visible`` (the files a file may use, such as a
+        :class:`Visibility`) it is the first definition in one of them, else
+        the first definition: two files can define one number (Go's
+        registration conflict policy "warn" lets a binary hold both).
+        """
+        candidates = self._extension_lists().get((extendee.lstrip("."), number))
+        if not candidates:
+            return None
+        if visible is not None:
+            for symbol in candidates[:MAX_EXTENSION_CANDIDATES]:
+                if symbol.file in visible:
+                    return symbol
+        return candidates[0]
 
     def _suffix_index(self) -> Dict[int, List[Tuple[str, int]]]:
         """Recovered names by the hash of their ``/`` components folded from the last one (see :meth:`import_alias`)."""
@@ -364,23 +410,89 @@ class Registry:
             file = self.files.get(name)
         if file is None:
             return frozenset({name})
-        seen: Set[str] = {name}
-        pending = [str(d) for d in file.list("dependency") + file.list("option_dependency")]
-        while pending:
-            current = pending.pop()
-            if current in seen:
-                continue
-            seen.add(current)
+        return frozenset(self._walk(name, _imports(file)))
+
+    def visibility(self, name: str, file: Optional[Message] = None) -> "Visibility":
+        """:meth:`visible_files` as a membership test that walks the imports only when first asked.
+
+        The printer asks only about files that define options a file uses, so
+        most files never walk their imports (walking a chain of thousands of
+        public imports once for each of its files cost the square of its
+        length).
+        """
+        if file is None:
+            file = self.files.get(name)
+        return Visibility(self, name, _imports(file) if file is not None else ())
+
+    def _exports(self, current: str) -> Tuple[str, ...]:
+        """What importing ``current`` brings into view besides itself (remembered).
+
+        That is the recovered file the path names when it is a longer path of
+        one (:meth:`import_alias`), and the files ``current`` imports publicly.
+        """
+        found = self._exported.get(current)
+        if found is None:
+            out = []
             alias = self.import_alias(current)
             if alias is not None and alias != current:
-                pending.append(alias)
+                out.append(alias)
             imported = self.files.get(current)
             if imported is not None:
                 deps = imported.list("dependency")
                 for index in imported.list("public_dependency"):
                     if isinstance(index, int) and 0 <= index < len(deps):
-                        pending.append(str(deps[index]))
-        return frozenset(seen)
+                        out.append(str(deps[index]))
+            found = self._exported[current] = tuple(out)
+            self.export_lists += 1
+        return found
+
+    def _walk(self, name: str, roots: Sequence[str]) -> Set[str]:
+        """``name``, ``roots`` (its imports) and what they bring into view, transitively.
+
+        Each import followed costs a step of the registry's shared budget
+        (:data:`MAX_VISIBILITY_STEPS`); once it is spent, files are still
+        added but their own imports are not followed.  Only the first walk of
+        ``(name, roots)`` is charged: the steps it took are remembered (until
+        a file is added) and a later walk takes exactly as many, which
+        reaches the same files in the same order, so rendering one recovery
+        again prints the same text however much of the budget other walks
+        used in between.  The step count is kept instead of the files
+        reached: those sets would hold up to the whole budget of names at
+        once (a crafted chain of a few thousand public imports, hundreds of
+        megabytes for the whole session), the count is one number per file.
+        """
+        key = (name, tuple(roots))
+        limit = self._walk_steps.get(key)
+        first = limit is None
+        if limit is None:
+            limit = max(0, self._steps_left)
+        seen: Set[str] = {name}
+        pending = list(key[1])
+        steps = 0
+        cut = False
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if steps >= limit:
+                cut = True
+                continue
+            steps += 1
+            pending.extend(self._exports(current))
+        if first:
+            self._walk_steps[key] = steps
+            self._steps_left -= steps
+            if cut and not self._walk_cut_noted:
+                self._walk_cut_noted = True
+                self._conflict(f"stopped following public imports after {MAX_VISIBILITY_STEPS} steps; options "
+                               "defined in files reached only through more of them are printed as comments")
+        return seen
+
+    @property
+    def visibility_steps_left(self) -> int:
+        """Steps the visibility walks may still take (see :data:`MAX_VISIBILITY_STEPS`)."""
+        return self._steps_left
 
     def missing_dependencies(self, name: str, file: Optional[Message] = None) -> List[str]:
         """Imports of ``name`` (or of ``file``) that were not recovered under any name (protoc's own files excluded)."""
@@ -403,3 +515,32 @@ class Registry:
             if alias is not None and alias != dep:
                 result.append((str(dep), alias))
         return result
+
+
+def _imports(file: Message) -> List[str]:
+    """The paths ``file`` imports (option imports too)."""
+    return [str(d) for d in file.list("dependency") + file.list("option_dependency")]
+
+
+class Visibility:
+    """Whether a file may use another file's definitions (see :meth:`Registry.visibility`).
+
+    ``path in visibility`` answers as ``path in registry.visible_files(...)``
+    does; the walk over the imports runs on the first question that is not
+    about the file itself, and its answer is kept.
+    """
+
+    __slots__ = ("_registry", "_name", "_roots", "_seen")
+
+    def __init__(self, registry: Registry, name: str, roots: Sequence[str]) -> None:
+        self._registry = registry
+        self._name = name
+        self._roots = tuple(roots)
+        self._seen: Optional[Set[str]] = None
+
+    def __contains__(self, item: object) -> bool:
+        if item == self._name:
+            return True
+        if self._seen is None:
+            self._seen = self._registry._walk(self._name, self._roots)
+        return item in self._seen

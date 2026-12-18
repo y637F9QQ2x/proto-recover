@@ -14,7 +14,10 @@ from protofixtures import expected, field, file, loaded, message
 
 def test_names():
     assert cpp.filename_identifier("foo/bar-baz_q.proto") == "foo_2fbar_2dbaz_5fq_2eproto"
-    assert cpp.filename_identifier("é.proto") == "_e9_2eproto"
+    # protoc's FilenameIdentifier hex-encodes each byte of the UTF-8 name (é is c3 a9), not the code point
+    assert cpp.filename_identifier("é.proto") == "_c3_a9_2eproto"
+    assert cpp.protodef_symbol("café/m.proto") == "descriptor_table_protodef_caf_c3_a9_2fm_2eproto"
+    assert cpp.table_symbol("€.proto") == "descriptor_table__e2_82_ac_2eproto"  # a three-byte character
     assert cpp.protodef_symbol("a.proto") == "descriptor_table_protodef_a_2eproto"
     assert cpp.table_symbol("a.proto") == "descriptor_table_a_2eproto"
     assert cpp.namespace("fixtures.long") == "fixtures::long_" and cpp.namespace("") == ""
@@ -29,6 +32,19 @@ def test_class_names_follow_the_generator_order():
     names = cpp.class_names(decode_message(data, "FileDescriptorProto"))
     assert names == [("p.A.A1.A11", "A_A1_A11"), ("p.A.A1", "A_A1"), ("p.A.MEntry", "A_MEntry_DoNotUse"),
                      ("p.A", "A"), ("p.class", "class_")]
+
+
+def test_class_names_under_a_keyword_parent_follow_protoc():
+    # protoc's ClassName is ClassName(parent) + "_" + name, and the parent's is already "delete_"
+    entry = message("XEntry", [field("key", 1, 9), field("value", 2, 9)], options=b"\x38\x01")
+    data = file("k.proto", package="pkg", messages=[message("delete", nested=[message("Foo"), entry,
+                                                                            message("int", nested=[message("If")])])])
+    names = cpp.class_names(decode_message(data, "FileDescriptorProto"))
+    assert names == [("pkg.delete.Foo", "delete__Foo"), ("pkg.delete.XEntry", "delete__XEntry_DoNotUse"),
+                     ("pkg.delete.int.If", "delete__int_If"), ("pkg.delete.int", "delete__int"),
+                     ("pkg.delete", "delete_")]
+    rtti = cpp.itanium_name("pkg", "delete__Foo")
+    assert rtti == "N3pkg11delete__FooE" and cpp.demangle(rtti) == "pkg::delete__Foo"
 
 
 @pytest.mark.parametrize("name, result", [

@@ -10,8 +10,8 @@ from .errors import LimitError, ParseError
 from .wire import (I64, LEN, SGROUP, VARINT, WIRE_TYPE_NAMES, Field, double_from_bits, iter_fields, read_varint,
                    signed32, signed64)
 
-__all__ = ["MAX_DEPTH", "MAX_FIELDS", "Budget", "Message", "UnknownField", "decode_message", "decode_value", "store",
-           "unknown_field", "wire_type_ok"]
+__all__ = ["MAX_DEPTH", "MAX_FIELDS", "TEXT_FIELDS", "Budget", "Message", "UnknownField", "decode_message",
+           "decode_value", "raw_text", "store", "unknown_field", "wire_type_ok"]
 
 #: Deepest message nesting accepted: the suite's recursion cap of 64 (protobuf's own default limit is 100; real
 #: descriptors nest far less deeply).
@@ -20,6 +20,22 @@ MAX_DEPTH = 64
 MAX_FIELDS = 2_000_000
 
 _LEN_KINDS = frozenset({"string", "bytes", "message"})
+#: ``string`` fields that hold text rather than a name.  ``descriptor.proto`` is proto2, so its strings are
+#: not checked for UTF-8: protoc and the runtimes keep a proto2 string default such as ``"\xff"`` as the raw
+#: bytes.  These decode with ``surrogateescape`` (each invalid byte becomes a lone surrogate that encodes back
+#: to it); every other string field is a name and must be valid UTF-8 (a plausibility check of the search).
+TEXT_FIELDS = frozenset({
+    ("FieldDescriptorProto", "default_value"),
+    ("FileOptions", "java_package"), ("FileOptions", "java_outer_classname"), ("FileOptions", "go_package"),
+    ("FileOptions", "objc_class_prefix"), ("FileOptions", "csharp_namespace"), ("FileOptions", "swift_prefix"),
+    ("FileOptions", "php_class_prefix"), ("FileOptions", "php_namespace"),
+    ("FileOptions", "php_metadata_namespace"), ("FileOptions", "ruby_package"),
+    ("FieldOptions.EditionDefault", "value"), ("FieldOptions.FeatureSupport", "deprecation_warning"),
+    ("FieldOptions.FeatureSupport", "removal_error"), ("UninterpretedOption", "aggregate_value"),
+    ("SourceCodeInfo.Location", "leading_comments"), ("SourceCodeInfo.Location", "trailing_comments"),
+    ("SourceCodeInfo.Location", "leading_detached_comments"), ("pb.file.CppFileOptions", "namespace"),
+    ("pb.enumvalue.JsonEnumValueOptions", "string"),
+})
 
 Value = Union[str, bytes, bool, int, float, "Message"]
 
@@ -80,15 +96,31 @@ class Message:
                 yield value
 
     def to_dict(self) -> Dict[str, Any]:
-        """A JSON-compatible form: enums by name (number when unnamed), bytes as base64, unknown fields listed."""
+        """A JSON-compatible form: enums by name (number when unnamed), bytes as base64, unknown fields listed.
+
+        A text field (:data:`TEXT_FIELDS`) whose bytes are not valid UTF-8 is
+        written as the base64 of those bytes (every value of a repeated one),
+        and ``_invalid_utf8`` lists the names of such fields, so the JSON
+        stays valid UTF-8 and loses nothing.
+        """
         out: Dict[str, Any] = {}
+        invalid: List[str] = []
         specs = schema.fields_by_name(self.type)
         for name, value in self.values.items():
             spec = specs.get(name)
-            if isinstance(value, list):
+            items = value if isinstance(value, list) else [value]
+            if (self.type, name) in TEXT_FIELDS and \
+                    any(isinstance(item, str) and raw_text(item) is not None for item in items):
+                invalid.append(name)
+                encoded = [base64.b64encode(item.encode("utf-8", "surrogateescape")).decode()
+                           if isinstance(item, str) else _json_value(spec, item) for item in items]
+                out[name] = encoded if isinstance(value, list) else encoded[0]
+            elif isinstance(value, list):
                 out[name] = [_json_value(spec, item) for item in value]
             else:
                 out[name] = _json_value(spec, value)
+        if invalid:
+            out["_invalid_utf8"] = invalid
         if self.unknown:
             out["_unknown"] = [{"number": u.number, "wire_type": WIRE_TYPE_NAMES[u.wire_type],
                                 "value": u.value if isinstance(u.value, int) else base64.b64encode(u.value).decode()}
@@ -125,10 +157,22 @@ def _scalar(kind: str, raw: int) -> Any:
 
 
 def _text(data, field: Field, type_name: str, name: str) -> str:
+    raw = bytes(data[field.start:field.end])
     try:
-        return bytes(data[field.start:field.end]).decode("utf-8")
+        return raw.decode("utf-8")
     except UnicodeDecodeError:
+        if (type_name, name) in TEXT_FIELDS:
+            return raw.decode("utf-8", "surrogateescape")
         raise ParseError(f"{type_name}.{name} is not valid UTF-8", field.start) from None
+
+
+def raw_text(value: str) -> Optional[bytes]:
+    """The bytes of a :data:`TEXT_FIELDS` value that is not valid UTF-8 (``None`` for valid text)."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "surrogateescape")
+    return None
 
 
 def _packed(data, spec: schema.FieldSpec, field: Field, budget: Budget) -> List[Any]:

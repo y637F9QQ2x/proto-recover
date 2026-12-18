@@ -590,12 +590,22 @@ class FileMetadata:
 
     def __init__(self, filename: str = "") -> None:
         self.filename = filename
+        self._display_name = ""
         self._session_id = FileMetadata._next_session[0]
         FileMetadata._next_session[0] += 1
 
     @property
     def session_id(self) -> int:
         return self._session_id
+
+    @property
+    def display_name(self) -> str:
+        """A set display name (a project's or a container entry's), else the leaf of ``filename``."""
+        return self._display_name or self.filename.replace("\\", "/").rsplit("/", 1)[-1]
+
+    @display_name.setter
+    def display_name(self, value: str) -> None:
+        self._display_name = str(value)
 
 
 class DataVariable:

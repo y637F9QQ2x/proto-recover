@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from proto_recover.core.emit import COMMENT, KEYWORDS, EmitOptions, render_file
+from proto_recover.core import emit as emit_module
+from proto_recover.core.emit import COMMENT, KEYWORDS, TRUNCATED, EmitOptions, render_file
 from proto_recover.core.message import decode_message
 from proto_recover.core.registry import Registry
 from proto_recover.core.wire import (EGROUP, SGROUP, encode_double, encode_float, encode_tag, encode_varint,
@@ -166,6 +167,20 @@ def test_maps_groups_and_oneofs():
     assert "message BadEntry" in text and any("map entry that no map field uses" in w for w in rendered.warnings)
     assert "optional Elsewhere other = 7;" in text and any("cannot be written as a group" in w
                                                          for w in rendered.warnings)
+
+
+def test_fields_that_share_one_map_entry_are_each_written_as_a_map_with_a_note():
+    # protoc gives every map field an entry of its own; a later field that names the first one's entry once
+    # referred to it as a message that was never declared, with no note
+    entry = message("EEntry", [field("key", 1, STRING), field("value", 2, INT32)], options=varint_field(7, 1))
+    rendered = render(file("c.proto", messages=[message("M", [
+        field("e", 1, MESSAGE, REPEATED, ".M.EEntry"), field("x", 2, INT32),
+        field("other", 7, MESSAGE, REPEATED, ".M.EEntry")], nested=[entry])]))
+    note = ("field 'other' uses the map entry M.EEntry of an earlier field, which protoc cannot express; it is "
+            "written as a map of its own, which protoc gives an entry message of its own")
+    assert rendered.text == ('syntax = "proto2";\n\nmessage M {\n  map<string, int32> e = 1;\n  optional int32 x = 2;\n'
+                             f"  {COMMENT} {note}\n  map<string, int32> other = 7;\n}}\n")
+    assert rendered.warnings == (note,)
 
 
 def test_field_problems():
@@ -486,3 +501,110 @@ def test_file_options_are_written_for_the_package_scope():
     plain = file("main.proto", package="a.b", deps=["opts.proto"], options=varint_field(50000, 7),
                  messages=[message("m", [field("x", 1, INT32, OPTIONAL)])])
     assert "option (a.opt) = 7;" in render(plain, opts).text
+
+
+def test_extension_group_bodies_keep_the_message_order_protoc_recorded():
+    # protoc records a group's body where its extend block stands: message_type [Foo, A, ExtGroup, B, M] and
+    # M.nested_type [N, Inner, P]; printing the blocks last moved ExtGroup and Inner to the end on recompiling
+    data = file("g.proto", package="p", syntax="proto2", messages=[
+        message("Foo", ranges=[(100, 200)]), message("A"), message("ExtGroup", [field("x", 1, INT32)]), message("B"),
+        message("M", [field("a", 1, INT32)], nested=[message("N"), message("Inner", [field("y", 1, INT32)]),
+                                                     message("P")],
+                extensions=[field("inner", 101, GROUP, OPTIONAL, ".p.M.Inner", extendee=".p.Foo"),
+                            field("plain", 102, INT32, OPTIONAL, extendee=".p.Foo")])],
+        extensions=[field("before", 103, INT32, OPTIONAL, extendee=".p.Foo"),
+                    field("extgroup", 100, GROUP, OPTIONAL, ".p.ExtGroup", extendee=".p.Foo"),
+                    field("after", 104, INT32, OPTIONAL, extendee=".p.Foo")])
+    text = render(data).text
+    order = [text.index(marker) for marker in (
+        "message Foo {", "message A {",
+        "extend Foo {\n  optional int32 before = 103;\n  optional group ExtGroup = 100 {",
+        "message B {", "message M {", "  message N {", "  extend Foo {\n    optional group Inner = 101 {",
+        "  message P {", "  extend Foo {\n    optional int32 plain = 102;",
+        "extend Foo {\n  optional int32 after = 104;")]
+    assert order == sorted(order), text
+    for once in ("group ExtGroup", "group Inner", "before = 103", "after = 104", "plain = 102"):
+        assert text.count(once) == 1, once
+
+
+def test_custom_options_take_the_definition_the_file_imports():
+    # two files define field option 50000 (Go's "warn" registration conflict policy lets a binary hold both);
+    # the one this file imports names the option, whichever was registered first
+    first = file("a_opts.proto", package="a", deps=["google/protobuf/descriptor.proto"],
+                 extensions=[field("x", 50000, STRING, OPTIONAL, extendee=".google.protobuf.FieldOptions")])
+    second = file("b_opts.proto", package="b", deps=["google/protobuf/descriptor.proto"],
+                  extensions=[field("y", 50000, INT32, OPTIONAL, extendee=".google.protobuf.FieldOptions")])
+    user = file("use_b.proto", package="u", deps=["b_opts.proto"],
+                messages=[message("M", [field("f", 1, INT32, OPTIONAL, options=varint_field(50000, 5))])])
+    files = [decoded(d) for d in (first, second, user)]
+    registry = Registry(files)
+    rendered = render_file(files[2], registry)
+    assert "optional int32 f = 1 [(b.y) = 5];" in rendered.text and rendered.warnings == ()
+    assert registry.extension("google.protobuf.FieldOptions", 50000).full_name == "a.x"  # the first, without a view
+    assert registry.extension(".google.protobuf.FieldOptions", 50000, {"b_opts.proto"}).full_name == "b.y"
+    assert registry.extension("google.protobuf.FieldOptions", 50000, set()).full_name == "a.x"
+    assert registry.extension("google.protobuf.FieldOptions", 50001, {"b_opts.proto"}) is None
+    neither = file("use_none.proto", package="n", messages=[message("M", [field("f", 1, INT32, OPTIONAL,
+                                                                             options=varint_field(50000, 5))])])
+    alone = render_file(decoded(neither), Registry(files + [decoded(neither)]))
+    assert "option (a.x) is defined in a_opts.proto, which this file does not import" in alone.warnings
+
+
+def test_a_proto2_string_default_that_is_not_utf8_is_written_as_its_bytes():
+    # descriptor.proto is proto2: protoc and the runtimes keep such a default as raw bytes
+    data = file("u.proto", package="u", syntax="proto2", options=len_field(11, b"ex.com/\xff;u"), messages=[
+        message("M", [field("s", 1, STRING, OPTIONAL, default=b"\xff\xfe"), field("t", 2, STRING, OPTIONAL)])])
+    rendered = render(data)
+    assert 'optional string s = 1 [default = "\\377\\376"];' in rendered.text
+    assert "optional string t = 2;" in rendered.text and 'option go_package = "ex.com/\\377;u";' in rendered.text
+    assert rendered.text.isascii() and rendered.warnings == ()
+
+
+def code_braces(text: str) -> list:
+    """The ``{`` and ``}`` of ``text`` outside comments and string literals, in order."""
+    found = []
+    for line in text.split("\n"):
+        if line.lstrip().startswith("//"):
+            continue
+        quote, escaped = "", False
+        for char in line:
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = ""
+            elif char in "'\"":
+                quote = char
+            elif char in "{}":
+                found.append(char)
+    return found
+
+
+def test_output_cut_at_any_point_stays_within_its_budget_and_closes_its_blocks(monkeypatch, fixture_registry):
+    files, registry = fixture_registry
+    for name in FIXTURE_FILES:
+        full = render_file(files[name], registry).text
+        step = max(1, len(full) // 50)
+        for limit in range(len(TRUNCATED) + 30, len(full) + step, step):
+            monkeypatch.setattr(emit_module, "output_budget", lambda size, limit=limit: limit)
+            rendered = render_file(files[name], registry)
+            assert len(rendered.text) <= max(limit, len(full)), (name, limit)
+            if rendered.text == full:
+                continue
+            assert len(rendered.text) <= limit and rendered.text.rstrip("\n").split("\n")[-1].lstrip("} ") in (
+                "", TRUNCATED), (name, limit)
+            assert TRUNCATED in rendered.text and any("output was truncated" in w for w in rendered.warnings)
+            depth = 0
+            for brace in code_braces(rendered.text):
+                depth += 1 if brace == "{" else -1
+                assert depth >= 0, (name, limit)
+            assert depth == 0, (name, limit)
+
+
+def test_long_notes_are_cut_short():
+    unknown = b"".join(varint_field(1000 + number, 1) for number in range(400))
+    rendered = render(file("a.proto", messages=[message("M", extra=unknown)]))
+    [note] = [w for w in rendered.warnings if "does not know" in w]
+    assert len(note) <= emit_module.MAX_NOTE + 30 and note.endswith(" characters)") and "(1000, 1001, " in note

@@ -55,6 +55,8 @@ _PROTOC_FILES = frozenset({"any.proto", "api.proto", "descriptor.proto", "durati
 _WINDOWS_RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} |
                               {f"{port}{digit}" for port in ("COM", "LPT") for digit in "123456789¹²³"})
 MAX_PATH = 200
+#: Longest path component in UTF-8 bytes: ext4, APFS and most other file systems refuse longer names.
+MAX_COMPONENT_BYTES = 255
 #: With more descriptors than this, the pointers to them are found in one pass over the image.
 _INDEX_THRESHOLD = 16
 
@@ -228,11 +230,13 @@ def _check_cancel(should_cancel: Cancel) -> None:
         raise AnalysisCancelled("analysis cancelled")
 
 
-def _instances(image: MemoryImage, found: Found, table: TableMatch, label_cache: Dict) -> Tuple[InstanceLabel, ...]:
+def _instances(image: MemoryImage, found: Found, table: TableMatch, label_cache: Dict,
+               tick: Optional[Callable[[], None]] = None) -> Tuple[InstanceLabel, ...]:
     """The default instances ``table`` lists, named once per (file, array, count) across one analysis.
 
     Crafted tables can share one array of up to a million instances; past
     :data:`~.cpp.MAX_INSTANCE_LABELS` names in all, tables get none.
+    ``tick`` is the cancellation poll of the naming loop.
     """
     key = (id(found.file), table.instances, table.num_messages)
     cached = label_cache.get(key)
@@ -242,7 +246,7 @@ def _instances(image: MemoryImage, found: Found, table: TableMatch, label_cache:
         labels: Tuple[InstanceLabel, ...] = ()
         label_cache["capped"] = True
     else:
-        labels = tuple(instance_labels(image, found.file, table))
+        labels = tuple(instance_labels(image, found.file, table, tick))
         label_cache["used"] = label_cache.get("used", 0) + len(labels)
     label_cache[key] = labels
     return labels
@@ -277,6 +281,7 @@ def relate(image: MemoryImage, found: Found, copies: Sequence[Found], registry: 
     if label_cache is None:
         label_cache = {}
     tables: List[CppTable] = []
+    tick = cancel_poll(should_cancel)
     if options.tables:
         for copy in copies:
             _check_cancel(should_cancel)
@@ -286,7 +291,8 @@ def relate(image: MemoryImage, found: Found, copies: Sequence[Found], registry: 
             known = pointers.get(copy.address, ()) if pointers is not None else None
             for table in find_tables(image, copy.address, copy.size, copy.name, refs, pointers=known):
                 _check_cancel(should_cancel)
-                tables.append(CppTable(table, table_symbol(copy.name), _instances(image, found, table, label_cache)))
+                tables.append(CppTable(table, table_symbol(copy.name),
+                                       _instances(image, found, table, label_cache, tick)))
     flavor = _flavor(found, copies, tables, go)
     go_types = None
     if options.tables and flavor == FLAVOR_GO:
@@ -337,8 +343,9 @@ def safe_relative_path(name: str) -> Optional[str]:
     """A relative output path for a descriptor file name, or ``None`` when it cannot be made safe.
 
     Names come from the binary: absolute paths, drive letters, ``..``
-    components, characters Windows rejects and reserved device names are not
-    allowed through.
+    components, characters Windows rejects, reserved device names and
+    components longer than :data:`MAX_COMPONENT_BYTES` UTF-8 bytes (which
+    Linux and macOS file systems cannot store) are not allowed through.
     """
     parts = []
     for part in name.replace("\\", "/").split("/"):
@@ -351,6 +358,8 @@ def safe_relative_path(name: str) -> Optional[str]:
             return None
         if clean.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED:  # "con .proto" is the device too
             clean = "_" + clean
+        if len(clean.encode("utf-8", "surrogatepass")) > MAX_COMPONENT_BYTES:
+            return None
         parts.append(clean)
     path = "/".join(parts)
     return path if parts and len(path) <= MAX_PATH else None
@@ -377,7 +386,7 @@ def export_plan(recovery: Recovery, *, short_names: bool = True, include_well_kn
     itself.  ``should_cancel`` is asked before each file.
     """
     plan: List[ExportFile] = []
-    used: Set[str] = {name.lower() for name in reserved}
+    used = _Paths(reserved)
     paths = _import_paths(recovery)
     for index, item in enumerate(recovery.files):
         _check_cancel(should_cancel)
@@ -386,15 +395,7 @@ def export_plan(recovery: Recovery, *, short_names: bool = True, include_well_kn
         path = safe_relative_path(paths.get(item.name, item.name))
         if path is None:
             path = f"_renamed/file_{index}.proto"
-        if path.lower() in used:
-            base = f"_conflicts/{item.found.address:x}"
-            candidate = f"{base}/{path}"
-            number = 1
-            while candidate.lower() in used:  # several conflicting copies in one stream share the address
-                candidate = f"{base}_{number}/{path}"
-                number += 1
-            path = candidate
-        used.add(path.lower())
+        path = used.claim(path, item.found.address)
         where = f"{item.found.address:#x}" + (f" (inside the stream there, at offset {item.found.inner_offset})"
                                               if item.found.compressed else "")
         header = (f"Recovered by proto-recover from the descriptor of {item.name!r}"
@@ -402,9 +403,45 @@ def export_plan(recovery: Recovery, *, short_names: bool = True, include_well_kn
                   f"found by {METHOD_LABELS.get(item.found.method, item.found.method)}. Comments and formatting of the "
                   "original source are not part of a descriptor.")
         rendered: RenderedFile = render_file(item.file, recovery.registry,
-                                             EmitOptions(short_names=short_names, header=header))
+                                             EmitOptions(short_names=short_names, header=header,
+                                                         source_size=len(item.found.data)))
         plan.append(ExportFile(path, item.name, rendered.text, rendered.warnings))
     return plan
+
+
+class _Paths:
+    """The output paths taken (compared ignoring case) and where the numbering of each conflict directory is.
+
+    Copies of one name inside one compressed stream share the stream's
+    address, so their directories are ``_conflicts/<address>``,
+    ``_conflicts/<address>_1`` and so on; the next number of each is kept,
+    so the k-th copy does not try the k - 1 taken ones first.
+    """
+
+    def __init__(self, reserved: Iterable[str]) -> None:
+        self.used: Set[str] = {name.lower() for name in reserved}
+        self._next: Dict[str, int] = {}
+        #: Membership tests made: a constant number per path, amortized.
+        self.checks = 0
+
+    def taken(self, path: str) -> bool:
+        self.checks += 1
+        return path.lower() in self.used
+
+    def claim(self, path: str, address: int) -> str:
+        """``path``, or a free path under ``_conflicts/`` when it is taken; the result is taken from now on."""
+        if self.taken(path):
+            base = f"_conflicts/{address:x}"
+            candidate = f"{base}/{path}"
+            key = candidate.lower()
+            number = self._next.get(key, 1)
+            while self.taken(candidate):
+                candidate = f"{base}_{number}/{path}"
+                number += 1
+            self._next[key] = number
+            path = candidate
+        self.used.add(path.lower())
+        return path
 
 
 def _import_paths(recovery: Recovery) -> Dict[str, str]:

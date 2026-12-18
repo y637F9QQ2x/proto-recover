@@ -373,6 +373,89 @@ def test_file_names_and_titles():
     assert plugin._file_name(NoFile()) == "view" and plugin._view_key(NoFile())[0] == "object"
 
 
+def test_names_come_from_the_display_name(tmp_path, monkeypatch):
+    # a library opened from inside an archive: filename is the archive, display_name the library
+    view = view_from_fixture("pyc", filename="/x/app.apk")
+    view.file.display_name = "libfoo.so"
+    assert plugin._file_name(view) == "libfoo.so" and plugin._title(view) == f"{plugin.MENU}: libfoo.so"
+    bn.queue_response("get_directory_name_input", str(tmp_path))
+    task = plugin.recover_files(view)
+    assert bn.PROMPTS[-1] == ("get_directory_name_input", ("Write the recovered .proto files to", "libfoo.so.protos"))
+    assert task.completed and bn.REPORTS[-1][1] == f"{plugin.MENU}: libfoo.so"
+    written = (tmp_path / "fixtures" / "p3.proto").read_text(encoding="utf-8")
+    assert " in libfoo.so at 0x" in written.splitlines()[0] and "app.apk" not in written
+    monkeypatch.setattr(type(view.file), "display_name", property(lambda self: 1 / 0))
+    assert plugin._file_name(view) == "app.apk"  # a failing core call falls back to the file's own name
+
+
+def test_writing_polls_cancellation_between_batches_and_reports_each_step(tmp_path, monkeypatch):
+    count = 2 * plugin.WRITE_BATCH + 22
+    blobs = b"".join(file(f"f{index}.proto", package="p", syntax="proto3") + b"\x00" for index in range(count))
+    view = bn.BinaryView(b"\x00" * 16 + zlib.compress(blobs, 9) + b"\x00" * 16, start=0x1000)
+    batches: list = []
+    real = plugin.write_files
+    monkeypatch.setattr(plugin, "write_files",
+                        lambda directory, outputs: batches.append(len(outputs)) or real(directory, outputs))
+    monkeypatch.setattr(plugin.RecoverTask, "_cancelled", lambda self: bool(batches))
+    bn.queue_response("get_directory_name_input", str(tmp_path))
+    task = plugin.recover_files(view)
+    assert not task.completed and batches == [plugin.WRITE_BATCH]  # the next batch's poll stopped it
+    assert len(list(tmp_path.glob("*.proto"))) == plugin.WRITE_BATCH and not (tmp_path / plugin.JSON_NAME).exists()
+    assert any(t == "cancelled" for _l, t, _g in bn.LOG)
+    steps = [text.split(": ", 1)[1] for text in task.progress_history if text.startswith(plugin.MENU + ": ")]
+    total = count + 2  # the .proto files, the descriptor set and the JSON export
+    for step in ("Rendering .proto files", "Writing the descriptor set", "Writing the JSON export",
+                 f"Writing files (0/{total})"):
+        assert step in steps, step
+    assert f"Writing files ({plugin.WRITE_BATCH}/{total})" not in steps
+    batches.clear()
+    monkeypatch.setattr(plugin.RecoverTask, "_cancelled", lambda self: False)
+    bn.queue_response("get_directory_name_input", str(tmp_path / "all"))
+    task = plugin.recover_files(view)
+    assert task.completed and len(task.written) == total and batches == [64, 64, total - 128]
+    steps = [text.split(": ", 1)[1] for text in task.progress_history if text.startswith(plugin.MENU + ": ")]
+    assert [s for s in steps if s.startswith("Writing files")] == [f"Writing files ({n}/{total})" for n in (0, 64, 128)]
+
+
+def test_an_unusable_directory_is_reported_once(tmp_path, monkeypatch):
+    blobs = b"".join(file(f"f{index}.proto", package="p", syntax="proto3") + b"\x00" for index in range(150))
+    view = bn.BinaryView(b"\x00" * 16 + zlib.compress(blobs, 9) + b"\x00" * 16, start=0x1000)
+    original = type(tmp_path).resolve
+
+    def resolve(self, *args, **kwargs):
+        if self.name == "bad":
+            raise OSError("bad name")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "resolve", resolve)
+    bn.queue_response("get_directory_name_input", str(tmp_path / "bad"))
+    task = plugin.recover_files(view)
+    assert task.completed and task.written == []  # three batches of files, one error line
+    assert sum("could not use the directory" in t for level, t, _g in bn.LOG if level == "error") == 1
+
+
+def test_export_reports_its_step_and_polls_cancellation(tmp_path, monkeypatch):
+    view = view_from_fixture("cpp36")
+    plugin.label_descriptors(view)  # the analysis is cached: the export starts at the writing
+    target = tmp_path / "out.binpb"
+    task = plugin.ExportTask(view, str(target))
+    plugin._launch(view, task)
+    assert task.completed and f"{plugin.MENU}: Writing the descriptor set" in task.progress_history
+    json_task = plugin.ExportTask(view, str(tmp_path / "out.json"))
+    plugin._launch(view, json_task)
+    assert json_task.completed and f"{plugin.MENU}: Writing the JSON export" in json_task.progress_history
+    late = tmp_path / "late.binpb"
+    monkeypatch.setattr(plugin.ExportTask, "_cancelled", lambda self: True)
+    cancelled = plugin.ExportTask(view, str(late))
+    plugin._launch(view, cancelled)
+    assert not cancelled.completed and not late.exists() and any(t == "cancelled" for _l, t, _g in bn.LOG)
+    asked: list = []
+    monkeypatch.setattr(plugin.ExportTask, "_cancelled", lambda self: asked.append(1) or len(asked) > 1)
+    second = plugin.ExportTask(view, str(late))
+    plugin._launch(view, second)
+    assert not second.completed and not late.exists() and len(asked) == 2  # asked again before writing
+
+
 def test_register_is_idempotent():
     plugin._REGISTERED = False
     try:

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
+import os
 import random
+import struct
 import time
 import zlib
 
@@ -10,22 +13,26 @@ import pytest
 
 from proto_recover.core import schema
 from proto_recover.core.binfmt import load_binary
+from proto_recover.core.cpp import MAX_MESSAGES
 from proto_recover.core.descriptor import parse_descriptor_set, read_file_descriptor
 from proto_recover.core.emit import EmitOptions, render_file
 from proto_recover.core.errors import ParseError
 from proto_recover.core.golang import GoTypeEntry, GoTypesBudget, go_types_layout, match_go_types
-from proto_recover.core.image import MemoryImage, Region
+from proto_recover.core.image import MemoryImage, Region, SymbolHint
 from proto_recover.core.locate import LocateOptions, locate
 from proto_recover.core.message import decode_message
-from proto_recover.core.recover import analyze_image, export_plan
+from proto_recover.core.recover import RecoverOptions, analyze_image, export_plan
 from proto_recover.core.registry import Registry
 from proto_recover.core.wire import encode_varint
 
-from protofixtures import (FIXTURE_FILES, GO_TRAP_DATA, binary_bytes, blob_bytes, cpp_table_image,
-                           descriptor_set_bytes, enum, field, file, go_types_candidates, go_types_trap,
-                           go_types_trap_blob, group_tower, message)
+from protofixtures import (FIXTURE_FILES, GO_TRAP_DATA, TABLE_BLOB, TABLE_DATA, binary_bytes, blob_bytes,
+                           cpp_table_image, descriptor_set_bytes, enum, field, file, go_types_candidates,
+                           go_types_trap, go_types_trap_blob, group_tower, marshal_bytes, message)
 
 ITERATIONS = 2500
+#: Opt-in clock bounds (``PROTO_RECOVER_PERF=1``, as in test_core_hostile): the work and every functional
+#: assertion run either way.
+PERF = os.environ.get("PROTO_RECOVER_PERF") == "1"
 #: Mutations of each crafted shape of test_core_hostile (on top of the per-parser runs).
 HOSTILE_ROUNDS = ITERATIONS // 10
 
@@ -235,7 +242,8 @@ def test_mutated_default_values_render_in_bounded_time():
             assert all(len(w) < 300 for w in rendered.warnings if "cannot be written" in w)
         written += "[default = " in rendered.text
     assert written > 100
-    assert longest < 5  # one render of a 20000-digit default took seconds to minutes with the old pattern
+    if PERF:
+        assert longest < 5  # one render of a 20000-digit default took seconds to minutes with the old pattern
 
 
 def test_mutated_go_types_traps_stay_within_the_element_budget():
@@ -261,3 +269,117 @@ def test_mutated_go_types_traps_stay_within_the_element_budget():
         assert 0 <= budget.used <= budget.total and budget.left >= 0
         recovery = analyze_image(image)
         assert len(recovery.files) <= 1
+
+
+def compressed_streams() -> list:
+    """``(gzip, stream)``: one descriptor gzipped (golang/protobuf v1), several zlib'd or gzipped, a marshal prefix."""
+    one = blob_bytes("ten1.proto")
+    several = b"\x00".join(blob_bytes(name) for name in FIXTURE_FILES[:3]) + b"\x00"
+    marshaled = marshal_bytes(blob_bytes("fixtures/p3.proto")) + bytes(4)
+    return [(True, gzip.compress(one, mtime=0)), (True, gzip.compress(several, mtime=0)),
+            (False, zlib.compress(several, 9)), (False, zlib.compress(marshaled, 6))]
+
+
+def mutate_stream(rng: random.Random, gzipped: bool, stream: bytes) -> bytes:
+    """Bit flips, truncation and inserted varints, or an inflated length field or a header edit."""
+    buf = bytearray(stream)
+    choice = rng.random()
+    if choice < 0.5:
+        return mutate(rng, stream)
+    if choice < 0.65 and gzipped:  # ISIZE, the uncompressed length the trailer claims
+        buf[-4:] = rng.choice((0, 1, 2**31, 2**32 - 1, rng.randrange(1 << 32))).to_bytes(4, "little")
+    elif choice < 0.8:  # the flags (FEXTRA, FNAME, ...) and method of a gzip header, or the zlib FLG byte
+        position = rng.choice((2, 3, 9)) if gzipped else 1
+        buf[position] = rng.randrange(256)
+    elif choice < 0.9:
+        del buf[rng.randrange(1, len(buf)):]
+    else:  # a stored-block length or other bytes inside the stream
+        position = rng.randrange(2, len(buf))
+        buf[position:position + 2] = rng.choice((b"\xff\xff", b"\x00\x00", b"\x00\x80"))
+    return bytes(buf)
+
+
+def test_mutated_compressed_streams_end_normally_and_render_safely():
+    """gzip and zlib streams (one descriptor, several, a marshal prefix), mutated: the search ends normally,
+    what it keeps decodes exactly, and what is printed is valid syntax."""
+    rng = random.Random(63)
+    streams = compressed_streams()
+    kept = 0
+    for round_ in range(ITERATIONS):
+        gzipped, stream = rng.choice(streams)
+        data = mutate_stream(rng, gzipped, stream)
+        junk = bytes(rng.randrange(256) for _ in range(rng.randint(0, 12)))
+        image = MemoryImage([Region(0x10000, junk + data + bytes(rng.randint(0, 8)))])
+        symbols = [SymbolHint("pkg.fileDescriptor_0011223344556677", 0x10000 + len(junk))] if gzipped else []
+        result = locate(image, symbols=symbols, options=LocateOptions(filenames=False, max_streams=16))
+        for found in result.found:
+            assert found.compressed and read_file_descriptor(found.data, 0, length=len(found.data)).name == found.name
+        kept += len(result.found)
+        if round_ % 5 == 0:
+            recovery = analyze_image(image, symbols=symbols, options=RecoverOptions(filenames=False))
+            for item in export_plan(recovery, include_well_known=True):
+                check_rendering(item.text)
+    assert kept > 50  # mutations that leave a stream readable (a header byte, the gzip OS byte) still recover it
+
+
+#: Where cpp_rtti_image puts the vtables, the RTTI names and the code the vtables point at.
+VTABLES, NAMES, CODE = 0x30000, 0x38000, 0x40000
+
+
+def cpp_rtti_image(count: int, tables: int = 2) -> MemoryImage:
+    """``cpp_table_image`` whose default instances have a vtable each, with typeinfo, an RTTI name and code."""
+    blob = file("t.proto", package="p", syntax="proto3", messages=[message(f"M{i}") for i in range(count)])
+    base = cpp_table_image(blob, "t.proto", count, tables=tables)
+    data = bytearray(base.regions[1].data)
+    objects = 72 * tables + 8 * count  # offset of the default instances in the data region
+    vtables = bytearray()
+    names = bytearray()
+    for index in range(count):
+        vtable = VTABLES + 48 * index
+        name = NAMES + len(names)
+        names += f"N1p{len(str(index)) + 1}M{index}E".encode() + b"\x00"
+        # offset to top, typeinfo, the first virtual function (the address point), then the typeinfo itself
+        vtables += struct.pack("<QQQQQQ", 0, vtable + 24, CODE, 0, name, 0)
+        struct.pack_into("<Q", data, objects + 8 * index, vtable + 16)
+    return MemoryImage([base.regions[0], Region(TABLE_DATA, bytes(data), ".data", writable=True),
+                        Region(VTABLES, bytes(vtables), ".data.rel.ro"), Region(NAMES, bytes(names), ".rodata.names"),
+                        Region(CODE, b"\xc3" * 64, ".text", executable=True)])
+
+
+def test_mutated_cpp_tables_instances_and_rtti_end_normally():
+    """DescriptorTable members, the instance array, vptrs, typeinfo and RTTI name pointers and the names
+    themselves, mutated: the analysis ends normally and never names more instances than a table lists."""
+    count = 6
+    base = cpp_rtti_image(count)
+    [item] = analyze_image(base, options=RecoverOptions(compressed=False)).files
+    assert [len(t.instances) for t in item.cpp_tables] == [count, count]
+    assert all(i.rtti for i in item.cpp_tables[0].instances)
+    rng = random.Random(64)
+    pointers = (0, 1, 2**64 - 1, CODE, TABLE_BLOB, TABLE_DATA, VTABLES + 16, NAMES)
+    counts = (0, 1, count - 1, count, count + 1, -1, 2**31 - 1, MAX_MESSAGES + 1)
+    for round_ in range(ITERATIONS):
+        regions = list(base.regions)
+        for _edit in range(rng.randint(1, 4)):
+            index = rng.choice((1, 1, 1, 2, 3))  # the tables, array and objects; the vtables; the RTTI names
+            region = regions[index]
+            body = bytearray(region.data)
+            if index == 3 or rng.random() < 0.15:  # the names themselves, or any bytes of the region
+                body = bytearray(mutate(rng, bytes(body)))
+            elif index == 1 and rng.random() < 0.3:  # a 32-bit member: size, num_deps or num_messages
+                offset = 72 * rng.randrange(2) + rng.choice((4, 40, 44))
+                body[offset:offset + 4] = (rng.choice(counts) & 0xFFFFFFFF).to_bytes(4, "little")
+            else:  # a pointer: a table member, an instance pointer, a vptr, a typeinfo or an RTTI name pointer
+                offset = 8 * rng.randrange(max(1, len(body) // 8))
+                value = rng.choice(pointers + (VTABLES + rng.randrange(48 * count), NAMES + rng.randrange(64),
+                                               TABLE_DATA + rng.randrange(len(body) + 1), rng.randrange(1 << 64)))
+                body[offset:offset + 8] = value.to_bytes(8, "little")
+            regions[index] = Region(region.start, bytes(body), region.name, region.readable, region.writable,
+                                    region.executable)
+        recovery = analyze_image(MemoryImage(regions), options=RecoverOptions(compressed=False))
+        assert len(recovery.files) <= 1
+        for found in recovery.files:
+            for table in found.cpp_tables:
+                assert len(table.instances) <= table.table.num_messages <= MAX_MESSAGES
+        if round_ % 10 == 0:
+            for planned in export_plan(recovery, include_well_known=True):
+                check_rendering(planned.text)

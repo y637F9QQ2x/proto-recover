@@ -437,8 +437,8 @@ def write_pe(sections: Sequence[Section], symbols: Sequence[Symbol], *, base: in
 
 
 def filename_identifier(name: str) -> str:
-    """protoc's C++ identifier for a file name: ``foo/bar.proto`` -> ``foo_2fbar_2eproto``."""
-    return "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):x}" for c in name)
+    """protoc's C++ identifier for a file name: ``foo/bar.proto`` -> ``foo_2fbar_2eproto`` (per UTF-8 byte)."""
+    return "".join(chr(b) if chr(b).isascii() and chr(b).isalnum() else f"_{b:x}" for b in name.encode("utf-8"))
 
 
 def _nested(parts: Sequence[str]) -> str:

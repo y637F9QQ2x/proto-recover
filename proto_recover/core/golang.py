@@ -21,7 +21,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 from .descriptor import is_map_entry
 from .errors import cancel_poll
 from .image import MemoryImage, Region, find
-from .message import Message
+from .message import Message, raw_text
 
 __all__ = [
     "MAX_GO_TYPES_ELEMENTS", "GoTypeEntry", "GoTypesBudget", "GoTypesMatch", "go_import_path", "go_sanitized",
@@ -69,10 +69,12 @@ def legacy_var(name: str) -> str:
 
 
 def go_import_path(file: Message) -> str:
-    """The Go import path of ``option go_package`` (empty when the option is absent)."""
+    """The Go import path of ``option go_package`` (empty when the option is absent or not valid UTF-8)."""
     options = file.get("options")
     value = options.get("go_package", "") if isinstance(options, Message) else ""
-    return str(value).split(";", 1)[0]
+    if not isinstance(value, str) or raw_text(value) is not None:  # no Go import path holds such bytes
+        return ""
+    return value.split(";", 1)[0]
 
 
 @dataclass(frozen=True)

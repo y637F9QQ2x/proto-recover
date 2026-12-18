@@ -14,23 +14,25 @@ For every ``.proto`` file the generated ``.pb.cc`` defines
   and the objects ``<Class>_globals_``; with the default build options the
   default instance still starts each object.
 
-``<id>`` is the file name with every character that is not a letter or digit
-replaced by ``_`` and its hex code (``foo/bar.proto`` -> ``foo_2fbar_2eproto``).
+``<id>`` is the file name with every byte of its UTF-8 encoding that is not an
+ASCII letter or digit replaced by ``_`` and its hex code (``foo/bar.proto`` ->
+``foo_2fbar_2eproto``, ``é`` -> ``_c3_a9``).
 """
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .descriptor import is_map_entry, iter_messages
+from .descriptor import is_map_entry
 from .image import MemoryImage
 from .message import Message
 
 __all__ = [
-    "MAX_INSTANCE_LABELS", "InstanceLabel", "TableMatch", "class_names", "demangle", "filename_identifier",
-    "find_tables", "instance_labels", "itanium_name", "namespace", "protodef_symbol", "table_symbol", "typeinfo_name",
-    "vtable_of",
+    "MAX_INSTANCE_LABELS", "TICK_EVERY", "CodeRanges", "InstanceLabel", "TableMatch", "class_names", "demangle",
+    "filename_identifier", "find_tables", "instance_labels", "itanium_name", "namespace", "protodef_symbol",
+    "table_symbol", "typeinfo_name", "vtable_of",
 ]
 
 MAX_DEPS = 100_000
@@ -58,7 +60,9 @@ def _resolve_keyword(name: str) -> str:
 
 
 def filename_identifier(name: str) -> str:
-    return "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):x}" for c in name)
+    """protoc's ``FilenameIdentifier``: it walks the bytes of the UTF-8 name, not its characters."""
+    return "".join(chr(b) if chr(b).isascii() and chr(b).isalnum() else f"_{b:x}"
+                   for b in name.encode("utf-8", "surrogatepass"))
 
 
 def protodef_symbol(name: str) -> str:
@@ -75,15 +79,27 @@ def namespace(package: str) -> str:
 
 
 def class_names(file: Message) -> List[Tuple[str, str]]:
-    """``(proto full name, C++ class name)`` of every message in generator order (map entries ``_DoNotUse``)."""
-    package = str(file.get("package", ""))
-    names = []
-    for full, message, _parent in iter_messages(file, order="post"):
-        relative = full[len(package) + 1:] if package else full
-        cls = _resolve_keyword(relative.replace(".", "_"))
-        if is_map_entry(message):
-            cls += "_DoNotUse"
-        names.append((full, cls))
+    """``(proto full name, C++ class name)`` of every message in generator order (map entries ``_DoNotUse``).
+
+    The class name is built as protoc's ``ClassName`` builds it: the parent's
+    class name (already keyword-resolved, so ``delete`` gives ``delete_``),
+    ``_``, the message name, ``_DoNotUse`` for a map entry, and the whole
+    resolved as a keyword once more.
+    """
+    names: List[Tuple[str, str]] = []
+
+    def walk(messages: Sequence[Message], scope: str, parent: Optional[str]) -> None:
+        for message in messages:
+            raw = str(message.get("name", ""))
+            full = f"{scope}.{raw}" if scope else raw
+            cls = (parent + "_" if parent is not None else "") + raw.replace(".", "_")
+            if is_map_entry(message):
+                cls += "_DoNotUse"
+            cls = _resolve_keyword(cls)
+            walk(list(message.messages("nested_type")), full, cls)  # nested messages first (post-order)
+            names.append((full, cls))
+
+    walk(list(file.messages("message_type")), str(file.get("package", "")), None)
     return names
 
 
@@ -175,8 +191,32 @@ def find_tables(image: MemoryImage, blob: int, size: int, name: str, refs: Itera
     return matches
 
 
-def vtable_of(image: MemoryImage, instance: int) -> Optional[int]:
-    """The vtable address point an object starts with, when it looks like one (``None`` otherwise)."""
+class CodeRanges:
+    """The executable regions of an image as sorted bounds: one membership test is a binary search."""
+
+    __slots__ = ("starts", "ends")
+
+    def __init__(self, image: MemoryImage) -> None:
+        code = [r for r in image.regions if r.executable]  # the image keeps its regions sorted and disjoint
+        self.starts = [r.start for r in code]
+        self.ends = [r.end for r in code]
+
+    def __bool__(self) -> bool:
+        return bool(self.starts)
+
+    def __contains__(self, address: object) -> bool:
+        if not isinstance(address, int):
+            return False
+        index = bisect.bisect_right(self.starts, address) - 1
+        return index >= 0 and address < self.ends[index]
+
+
+def vtable_of(image: MemoryImage, instance: int, code: Optional[CodeRanges] = None) -> Optional[int]:
+    """The vtable address point an object starts with, when it looks like one (``None`` otherwise).
+
+    ``code`` is :class:`CodeRanges` of ``image`` when the caller has it (it
+    is built otherwise, which walks every region).
+    """
     vptr = image.read_pointer(instance)
     if not vptr:
         return None
@@ -184,8 +224,9 @@ def vtable_of(image: MemoryImage, instance: int) -> Optional[int]:
     if region is None or region.executable:
         return None
     first = image.read_pointer(vptr)
-    code = [r for r in image.regions if r.executable]
-    if code and (first is None or not any(r.start <= first < r.end for r in code)):
+    if code is None:
+        code = CodeRanges(image)
+    if code and (first is None or first not in code):
         return None
     return vptr
 
@@ -220,14 +261,22 @@ class InstanceLabel:
     rtti: bool
 
 
-def instance_labels(image: MemoryImage, file: Message, table: TableMatch) -> List[InstanceLabel]:
+#: Instances named between two calls of :func:`instance_labels`' ``tick``.
+TICK_EVERY = 4096
+
+
+def instance_labels(image: MemoryImage, file: Message, table: TableMatch,
+                    tick: Optional[Callable[[], None]] = None) -> List[InstanceLabel]:
     """Name the default instances a table lists.
 
     The array holds one pointer per message in the generator's order; that
     only holds when the table's message count equals the file's, so nothing
     is named otherwise.  Where an object has a vtable with RTTI, the RTTI
     name decides which message it is (and an object whose RTTI names a class
-    of another file is left alone).
+    of another file is left alone).  The executable regions are listed once
+    per call and each distinct object is read once (crafted tables point
+    every entry at one object); ``tick`` (a cancellation poll that may
+    raise) is called every :data:`TICK_EVERY` instances.
     """
     classes = class_names(file)
     if table.num_messages != len(classes) or not classes:
@@ -235,13 +284,21 @@ def instance_labels(image: MemoryImage, file: Message, table: TableMatch) -> Lis
     package = str(file.get("package", ""))
     ns = namespace(package)
     by_class = {cls: full for full, cls in classes}
+    code = CodeRanges(image)
+    seen: Dict[int, Tuple[Optional[int], Optional[str]]] = {}  # object -> (vtable, RTTI class)
     labels = []
     for index, (full, cls) in enumerate(classes):
+        if tick is not None and index and index % TICK_EVERY == 0:
+            tick()
         pointer = image.read_pointer(table.instances + index * image.ptrsize)
         if not pointer or not image.contains(pointer):
             continue
-        vtable = vtable_of(image, pointer)
-        rtti = demangle(typeinfo_name(image, vtable) or "") if vtable is not None else None
+        known = seen.get(pointer)
+        if known is None:
+            vtable = vtable_of(image, pointer, code)
+            known = seen[pointer] = (vtable, demangle(typeinfo_name(image, vtable) or "")
+                                     if vtable is not None else None)
+        vtable, rtti = known
         if rtti is not None:
             prefix = ns + "::" if ns else ""
             rtti_class = rtti[len(prefix):] if rtti.startswith(prefix) else None

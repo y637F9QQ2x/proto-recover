@@ -252,17 +252,64 @@ class _Covered:
         return index >= 0 and addr < self.ends[index]
 
 
-def _name_candidates(buf, name_end: int) -> Iterable[int]:
+class _Newlines:
+    """The last ``0x0A`` byte before a position of one buffer, for name ends that come in increasing order.
+
+    Each lookup searches only the bytes the previous lookups did not cover
+    (a buffer dense with ``.proto`` names would otherwise have the same few
+    kilobytes before each name searched again), and ``scanned`` counts the
+    bytes searched since :meth:`take` last read it: the work a name that
+    starts no blob is charged for.
+    """
+
+    __slots__ = ("buf", "low", "high", "last", "scanned")
+
+    def __init__(self, buf) -> None:
+        self.buf = buf
+        self.low = self.high = 0  # [low, high) was searched; ``last`` is its last 0x0A byte (or -1)
+        self.last = -1
+        self.scanned = 0
+
+    def _rfind(self, start: int, end: int) -> int:
+        tag = self.buf.rfind(b"\n", start, end)
+        self.scanned += end - (tag if tag >= 0 else start)  # rfind reads from the end back to its hit
+        return tag
+
+    def last_before(self, floor: int, end: int) -> int:
+        """``buf.rfind(b"\\n", floor, end)``."""
+        if end <= floor:
+            return -1
+        if self.low <= floor <= self.high <= end:  # extends what was searched: only the new bytes are read
+            tag = self._rfind(self.high, end)
+            if tag >= 0:
+                self.last = tag
+            else:  # none among the new bytes: the last one searched before, if it is past the floor
+                tag = self.last if self.last >= floor else -1
+            self.high = end
+            return tag
+        tag = self._rfind(floor, end)
+        self.low, self.high, self.last = floor, end, tag
+        return tag
+
+    def take(self) -> int:
+        """The bytes searched since the last call."""
+        scanned, self.scanned = self.scanned, 0
+        return scanned
+
+
+def _name_candidates(buf, name_end: int, newlines: Optional[_Newlines] = None) -> Iterable[int]:
     """Tag positions that could start a blob whose file name ends at ``name_end``.
 
     The tag ``0x0A`` is followed by the name length and the name; a name holds
     no control characters, so once a ``0x0A`` byte turns out not to be the tag,
     only the two positions before it can still be (the length takes one or
     two bytes).  This covers a 10-byte name, whose length byte is ``0x0A``
-    too.
+    too.  ``newlines`` (one per buffer, asked in increasing ``name_end``
+    order) remembers what earlier names searched.
     """
     floor = max(0, name_end - MAX_NAME - 3)
-    tag = buf.rfind(b"\n", floor, max(floor, name_end - 8))
+    end = max(floor, name_end - 8)
+    tag = newlines.last_before(floor, end) if newlines is not None else buf.rfind(b"\n", floor, end)
     if tag < 0:
         return
     for candidate in (tag, tag - 1, tag - 2):
@@ -496,21 +543,33 @@ class _Search:
 
     # -- 3. file names
     def scan_names(self, region: Region) -> None:
+        """Back up from every ``.proto`` name to a blob that starts with it.
+
+        The search back from a name that starts no blob is charged like a
+        rejected candidate (at least one byte per name), so data dense with
+        such names uses up the decoding budget instead of the user's time.
+        """
         data = region.data
+        newlines = _Newlines(data)
         pos = find(data, b".proto", tick=self.poll)
         while pos >= 0 and not self.full and not self.exhausted:
             self.stats["name_hits"] += 1
             self.tick(512)
             name_end = pos + 6
             if region.start + pos not in self.covered:
-                for tag in _name_candidates(data, name_end):
+                hit = False
+                for tag in _name_candidates(data, name_end, newlines):
                     if region.start + tag in self.covered:
                         continue
                     result = _read_named_blob(data, tag, self.charge)
                     if result is not None:
                         blob, marshal = result
                         self.add_blob(region, blob, METHOD_MARSHAL if marshal else METHOD_FILENAME, "")
+                        hit = True
                         break
+                scanned = newlines.take()
+                if not hit:
+                    self.charge(0, scanned)
             pos = find(data, b".proto", pos + 1, tick=self.poll)
 
     # -- 4. compressed streams
@@ -570,12 +629,15 @@ class _Search:
                 return self.add(Found(address, blob.size, bytes(output), blob.file, method, region.name, True,
                                       stream_size=consumed, symbol=symbol, warnings=blob.warnings))
         added = False
+        newlines = _Newlines(output)
         pos_name = find(output, b".proto", tick=self.poll)
         inner = _Covered()
         while pos_name >= 0 and not self.full and not self.exhausted:
+            self.tick(512)  # a stream of megabytes can hold millions of names
             name_end = pos_name + 6
             if pos_name not in inner:
-                for tag in _name_candidates(output, name_end):
+                hit = False
+                for tag in _name_candidates(output, name_end, newlines):
                     found = _read_named_blob(output, tag, self.charge)
                     if found is None:
                         continue
@@ -584,7 +646,11 @@ class _Search:
                     added = self.add(Found(address, blob.size, bytes(output[blob.start:blob.end]), blob.file, method,
                                            region.name, blob.exact, stream_size=consumed, inner_offset=blob.start,
                                            symbol=symbol, warnings=blob.warnings), cover=False) or added
+                    hit = True
                     break
+                scanned = newlines.take()
+                if not hit:
+                    self.charge(0, scanned)  # as in scan_names
             pos_name = find(output, b".proto", pos_name + 1, tick=self.poll)
         if added:
             self.covered.add(address, address + consumed)

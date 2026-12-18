@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import base64
 import json
 
+from proto_recover.core.golang import go_import_path
 from proto_recover.core.image import MemoryImage, Region
 from proto_recover.core.locate import decode_at
 from proto_recover.core.recover import analyze_image, recover_one
 from proto_recover.core.report import (MAX_SHOWN, blob_comment, export_json, markdown_report, md_escape,
                                        metadata_summary, plain, plaintext_report, strip_comment)
+
+from proto_recover.core.wire import len_field
 
 from protofixtures import blob_bytes, field, file, loaded, message
 
@@ -141,3 +145,23 @@ def test_plaintext_lists_each_file():
     recovery = analyze_image(MemoryImage([Region(0, blob_bytes("ten1.proto"))]))
     plain = plaintext_report(recovery, "Title", "app")
     assert plain.startswith("Title\n=====\n") and "ten1.proto  [ten, proto3]" in plain
+
+
+def test_a_descriptor_with_a_default_that_is_not_utf8_is_found_whole_and_exported_losslessly():
+    # a proto2 string default holds raw bytes (protoc and the runtimes accept "\xff\xfe"); failing to decode it
+    # ended the scanned blob after the package, so the messages were lost
+    raw = file("u.proto", package="u", syntax="proto2", options=len_field(11, b"ex.com/\xff;u"), messages=[
+        message("M", [field("s", 1, 9, 1, default=b"\xff\xfe"), field("t", 2, 9, 1)])])
+    recovery = analyze_image(MemoryImage([Region(0x1000, bytes(8) + raw + bytes(8))]))
+    [item] = recovery.files
+    assert item.found.size == len(raw) and item.counts["messages"] == 1
+    [msg] = item.file.messages("message_type")
+    assert [f.get("name") for f in msg.messages("field")] == ["s", "t"]
+    assert go_import_path(item.file) == ""  # no Go import path is made of bytes that are not text
+    data = (json.dumps(export_json(recovery), indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    descriptor = json.loads(data.decode("utf-8"))["files"][0]["descriptor"]
+    first = descriptor["message_type"][0]["field"][0]
+    assert first["default_value"] == base64.b64encode(b"\xff\xfe").decode() and first["_invalid_utf8"] == [
+        "default_value"]
+    assert descriptor["options"]["go_package"] == base64.b64encode(b"ex.com/\xff;u").decode()
+    assert "_invalid_utf8" not in descriptor["message_type"][0]["field"][1]

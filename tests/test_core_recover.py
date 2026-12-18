@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import gzip
 import io
+import re
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -194,6 +196,42 @@ def test_safe_relative_paths():
     assert safe_relative_path("../x.proto") is None and safe_relative_path("a/../../x") is None
     assert safe_relative_path("") is None and safe_relative_path("a/ ./b") is None
     assert safe_relative_path("x" * 300) is None
+
+
+def test_the_readme_describes_the_output_paths_the_code_writes():
+    # the README once said absolute paths and device names were written as _renamed/file_<n>.proto: they are
+    # cleaned instead, and only the cases it lists now fall back
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    bullet = readme.split("- Names come from the binary", 1)[1].split("\n- ", 1)[0]
+    examples = re.findall(r"`([^`]+)`\s+is\s+written\s+as\s+`([^`]+)`", bullet)
+    assert sorted(examples) == [("/abs/x.proto", "abs/x.proto"), ("C:/x.proto", "C_/x.proto"),
+                                ("con.proto", "_con.proto")]
+    for name, path in examples:
+        assert safe_relative_path(name) == path
+        [item] = export_plan(analyze_image(MemoryImage([Region(0x1000, bytes(8) + file(name, package="p")
+                                                               + bytes(8))])))
+        assert (item.name, item.path) == (name, path)
+    assert "is written as `_renamed/file_<n>.proto`" in " ".join(bullet.split())
+    # the listed fallbacks: a component of only spaces and dots other than "." (".." too), no component, more
+    # than 200 characters once cleaned, a component longer than 255 UTF-8 bytes
+    for name in ("a/../b.proto", "a/ ./b.proto", "a/.../b.proto", "", "/./", "x" * 201, "é" * 128):
+        assert safe_relative_path(name) is None, name
+    assert safe_relative_path("a/./b.proto") == "a/b.proto" and safe_relative_path("a\\b.proto") == "a/b.proto"
+    assert safe_relative_path("x" * 200) == "x" * 200 and safe_relative_path("a/\x01b?.proto ") == "a/_b_.proto"
+
+
+def test_path_components_longer_than_linux_and_macos_allow_fall_back():
+    # 136 characters pass the 200-character path limit, but 266 UTF-8 bytes exceed the 255 a component may hold
+    # on ext4 and APFS: writing the file failed there with "File name too long"
+    long = "é" * 130 + ".proto"
+    assert len(long) <= recover_module.MAX_PATH and safe_relative_path(long) is None
+    fits = "a/" + "é" * 124 + "x.proto"  # 255 bytes in its last component
+    assert safe_relative_path(fits) == fits and safe_relative_path("é" * 125 + ".proto") is None
+    assert safe_relative_path("con." + "é" * 125) == "_con." + "é" * 125  # 255 bytes with the prefix
+    assert safe_relative_path("con." + "é" * 125 + "x") is None  # 256 bytes with the device-name prefix
+    blob = file(long, package="p", syntax="proto3")
+    [item] = export_plan(analyze_image(MemoryImage([Region(0x1000, bytes(8) + blob + bytes(8))])))
+    assert item.name == long and item.path == "_renamed/file_0.proto"
 
 
 def test_export_plan():

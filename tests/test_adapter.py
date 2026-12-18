@@ -409,6 +409,8 @@ def test_many_descriptors_in_one_stream_write_one_bounded_comment(monkeypatch):
     assert gets == [address] and [a for a, _n in sets] == [address]
     assert sum(n for _a, n in sets) <= (adapter.MAX_COMMENT_LINES + 2) * 1100
     assert summary.comments == 1 and summary.errors == 0
+    # one stream: one variable and one symbol, counted once (not 5000 blobs and 4999 "existing names kept")
+    assert summary.blobs_typed == 1 and summary.symbols_named == 1 and summary.names_kept == 0
     text = real_get(address)
     lines = text.split("\n")
     assert lines[0] == "mine" and len(lines) == adapter.MAX_COMMENT_LINES + 2
@@ -488,3 +490,23 @@ def test_merge_and_remove_comments():
     assert any("Removing comments" in m for m in messages)
     with pytest.raises(AnalysisCancelled):
         adapter.remove_comments(many, cancelled=lambda: True)
+
+
+def test_removing_many_address_comments_polls_and_reports_progress():
+    # every comment the plugin writes is an address comment: that loop is most of the work
+    view = bn.BinaryView(b"\x00" * 16)
+    count = 3 * adapter._FLUSH_POLL + 7
+    for address in range(count):
+        view.set_comment_at(address, f"mine {address}\n[proto-recover] line {address}")
+    before = dict(view.comments)
+    asked: list = []
+    with pytest.raises(AnalysisCancelled):
+        adapter.remove_comments(view, cancelled=lambda: asked.append(1) or len(asked) > 2)
+    assert len(asked) == 3 and view.comments == before and view.reverted == 1  # the run was undone
+    with pytest.raises(AnalysisCancelled):  # asked before anything is listed or changed
+        adapter.remove_comments(view, cancelled=lambda: True)
+    assert view.comments == before
+    messages: list = []
+    assert adapter.remove_comments(view, progress=messages.append, cancelled=lambda: False) == count
+    assert messages == [f"Removing comments ({index * adapter._FLUSH_POLL}/{count} addresses)" for index in (1, 2, 3)]
+    assert view.comments == {address: f"mine {address}" for address in range(count)}

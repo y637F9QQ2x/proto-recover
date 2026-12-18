@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 from . import schema
 from .errors import ParseError
 from .message import Budget, Message, decode_message, decode_value, store, wire_type_ok
-from .wire import LEN, iter_fields, read_field
+from .wire import EGROUP, LEN, SGROUP, iter_fields, read_field, read_tag
 
 __all__ = [
     "CONTENT_FIELDS", "FILE_TYPE", "MAX_BLOB", "MAX_NAME", "NAME_LOAD_BASE", "NAME_LOAD_PER_BYTE", "SYNTAXES",
@@ -234,7 +234,13 @@ def name_load(file: Message) -> NameLoad:
 
 
 def _scan(data, start: int, limit: int) -> Tuple[Message, int, int]:
-    """``(file, end of the blob, end of what was examined)``: a field that failed was read up to its end."""
+    """``(file, end of the blob, end of what was examined)``: a field that failed was read up to its end.
+
+    ``FileDescriptorProto`` has no group fields, so a group tag ends the blob
+    before the group is walked (a walk reads up to the end of the data, and a
+    rejected candidate must only cost what the search is charged for).  What
+    a failed read got through counts as examined.
+    """
     specs = schema.fields_of(FILE_TYPE)
     message = Message(FILE_TYPE, start, start)
     budget = Budget()
@@ -242,15 +248,24 @@ def _scan(data, start: int, limit: int) -> Tuple[Message, int, int]:
     last = 0
     while pos < limit:
         try:
+            _number, wire_type, _after = read_tag(data, pos, limit)
+            if wire_type in (SGROUP, EGROUP):
+                break
             field = read_field(data, pos, limit)
-        except ParseError:
+        except ParseError as exc:
+            examined = max(examined, exc.offset if exc.offset is not None and exc.offset <= limit else limit)
             break
+        # what reading the field went through: the whole of a number, the tag and length of a LEN field
+        read_to = field.start if field.wire_type == LEN else field.next
         spec = specs.get(field.number)
         if spec is None or (pos == start and field.number != 1) or field.number < last:
+            examined = max(examined, read_to)
             break
         if field.number == last and not spec.repeated:
+            examined = max(examined, read_to)
             break  # a second name (the next blob) or a repeated singular field
         if not wire_type_ok(spec, field.wire_type):
+            examined = max(examined, read_to)
             break
         try:
             values = decode_value(data, spec, field, FILE_TYPE, 0, budget)

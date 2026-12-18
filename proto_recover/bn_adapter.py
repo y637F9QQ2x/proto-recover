@@ -308,6 +308,10 @@ class _Writer:
         #: Default instances and vtables labeled in this run (tables can list the same instances).
         self.instances_done: Set[int] = set()
         self.vtables_done: Set[int] = set()
+        #: Descriptor addresses typed and named in this run (descriptors inside one compressed stream share
+        #: the stream's address: it is typed and named once and counted once).
+        self.typed_done: Set[int] = set()
+        self.named_done: Set[int] = set()
 
     def check(self) -> None:
         if self.cancelled is not None and self.cancelled():
@@ -406,14 +410,18 @@ class _Writer:
 def _apply_blob(writer: _Writer, item: RecoveredFile) -> None:
     for copy in item.copies:
         writer.check()
-        if copy.compressed:
-            ok = writer.data_var(copy.address, bn.Type.array(bn.Type.int(1, False), copy.stream_size),
-                                 "the compressed descriptor")
-        else:
-            ok = writer.data_var(copy.address, bn.Type.array(bn.Type.char(), copy.size), "the descriptor")
-        if ok:
-            writer.summary.blobs_typed += 1
-        writer.symbol(copy.address, item.label if copy is item.found else f"{item.label}.copy_{copy.address:x}")
+        if copy.address not in writer.typed_done:  # another descriptor of the same stream typed it already
+            writer.typed_done.add(copy.address)
+            if copy.compressed:
+                ok = writer.data_var(copy.address, bn.Type.array(bn.Type.int(1, False), copy.stream_size),
+                                     "the compressed descriptor")
+            else:
+                ok = writer.data_var(copy.address, bn.Type.array(bn.Type.char(), copy.size), "the descriptor")
+            if ok:
+                writer.summary.blobs_typed += 1
+        if copy.address not in writer.named_done:  # (the name this run gave it is no existing name kept)
+            writer.named_done.add(copy.address)
+            writer.symbol(copy.address, item.label if copy is item.found else f"{item.label}.copy_{copy.address:x}")
         writer.comment(copy.address, blob_comment(item))
 
 
@@ -573,10 +581,23 @@ def apply_recovery(bv, recovery: Recovery, options: ApplyOptions = ApplyOptions(
 
 
 def remove_comments(bv, *, progress: Progress = None, cancelled: Cancelled = None) -> int:
-    """Remove every ``[proto-recover]`` comment line (view and function comments) in one undo step."""
+    """Remove every ``[proto-recover]`` comment line (view and function comments) in one undo step.
+
+    ``cancelled`` is asked before the comments are listed and every
+    :data:`_FLUSH_POLL` addresses (cancelling reverts the run where the API
+    allows); ``progress`` hears how far the address comments are.
+    """
     count = 0
     with _undo_group(bv):
-        for addr, text in dict(getattr(bv, "address_comments", None) or {}).items():
+        if cancelled is not None and cancelled():
+            raise AnalysisCancelled("cancelled while removing comments")
+        comments = dict(getattr(bv, "address_comments", None) or {})
+        for index, (addr, text) in enumerate(comments.items()):
+            if index and index % _FLUSH_POLL == 0:
+                if cancelled is not None and cancelled():
+                    raise AnalysisCancelled("cancelled while removing comments")
+                if progress is not None:
+                    progress(f"Removing comments ({index}/{len(comments)} addresses)")
             if COMMENT_PREFIX in (text or ""):
                 stripped = strip_comment(text)
                 if stripped != text:
