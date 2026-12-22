@@ -15,7 +15,8 @@ from proto_recover.core.errors import AnalysisCancelled
 from proto_recover.core.image import MemoryImage, Region
 from proto_recover.core.locate import decode_at
 from proto_recover.core.recover import (RecoverOptions, analyze_file, analyze_image, blob_label, descriptor_set,
-                                        export_plan, recover_one, safe_relative_path)
+                                        descriptor_set_left_out, descriptor_set_warning, export_plan, recover_one,
+                                        safe_relative_path)
 from proto_recover.core.wire import varint_field
 
 from protofixtures import (BINARIES, FIXTURE_FILES, binary_bytes, blob_bytes, cpp_table_image, expected, field, file,
@@ -345,3 +346,44 @@ def test_the_go_check_and_runtime_hints_poll_cancellation(monkeypatch):
     assert polls
     with pytest.raises(AnalysisCancelled):
         recover_module.runtime_hints(image, tick=stop)
+
+
+def two_files_of_one_name(count: int = 2) -> MemoryImage:
+    blobs = [file("x.proto", package=f"p{index}", syntax="proto3") for index in range(count)]
+    other = file("y.proto", package="y", syntax="proto3")
+    return MemoryImage([Region(0x1000, b"\x00" + b"\x00".join(blobs + [other]) + b"\x00")])
+
+
+def test_descriptor_set_says_which_files_of_a_shared_name_it_left_out():
+    recovery = analyze_image(two_files_of_one_name())
+    assert sorted(f.name for f in recovery.files) == ["x.proto", "x.proto", "y.proto"]
+    names = [blob.name for blob in parse_descriptor_set(descriptor_set(recovery))]
+    assert sorted(names) == ["x.proto", "y.proto"]  # protoc rejects a second file of one name
+    [left_out] = descriptor_set_left_out(recovery)
+    kept = next(f for f in recovery.files if f.name == "x.proto" and f is not left_out)
+    assert left_out.name == "x.proto" and left_out.found.data not in descriptor_set(recovery)
+    assert kept.found.data in descriptor_set(recovery)
+    warning = descriptor_set_warning(recovery)
+    assert warning == ("descriptor set: 1 files with a duplicate name were not included (protoc rejects duplicate "
+                       "names): 'x.proto'")
+    clean = analyze_image(MemoryImage([Region(0x1000, b"\x00" + file("y.proto", package="y") + b"\x00")]))
+    assert descriptor_set_left_out(clean) == [] and descriptor_set_warning(clean) == ""
+
+
+def test_descriptor_set_warning_counts_every_left_out_file_and_lists_a_few_names():
+    blobs = [file(f"n{index}.proto", package=f"p{index}{copy}", syntax="proto3")
+             for index in range(recover_module.MAX_LEFT_OUT_NAMES + 2) for copy in range(3)]
+    recovery = analyze_image(MemoryImage([Region(0x1000, b"\x00" + b"\x00".join(blobs) + b"\x00")]))
+    names = recover_module.MAX_LEFT_OUT_NAMES + 2
+    left_out = descriptor_set_left_out(recovery)
+    assert len(left_out) == 2 * names
+    warning = descriptor_set_warning(recovery)
+    assert warning.startswith(f"descriptor set: {len(left_out)} files with a duplicate name were not included")
+    assert warning.endswith(" and 2 more") and warning.count(".proto'") == recover_module.MAX_LEFT_OUT_NAMES
+    assert len(parse_descriptor_set(descriptor_set(recovery))) == names
+
+
+@pytest.mark.parametrize("key", sorted(BINARIES))
+def test_fixture_binaries_load_without_loader_warnings(key):
+    assert loaded(key).warnings == ()
+    assert not analysis(key).truncated

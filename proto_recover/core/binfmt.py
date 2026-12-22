@@ -58,6 +58,8 @@ class LoadedBinary:
     symbols: Tuple[SymbolHint, ...]
     format: str
     arch: str = ""
+    #: What the loader left out or cut (a failed parse, headers, symbols, names or zero fill past a cap).
+    warnings: Tuple[str, ...] = ()
 
 
 def _unpack(fmt: str, data: bytes, offset: int) -> tuple:
@@ -117,6 +119,36 @@ class _Budget:
         self.symbols_left = MAX_SYMBOLS
         #: Characters of names that may still be read (see :meth:`name`).
         self.names_left = max(MAX_MAPPING_FACTOR * size, MIN_NAME_CHARS)
+        self.names_total = self.names_left
+        #: Notes on data left out, in the order they were first given (each once).
+        self.notes: List[str] = []
+        self.symbols_dropped = 0
+        self.fill_dropped = 0
+        self.names_spent = False
+
+    def note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def headers(self, what: str, count: int) -> int:
+        """How many of ``count`` headers of kind ``what`` are read (:data:`MAX_HEADERS`; a cut is noted)."""
+        if count > MAX_HEADERS:
+            self.note(f"{what} truncated at {MAX_HEADERS} of {count}")
+        return min(count, MAX_HEADERS)
+
+    def warnings(self) -> Tuple[str, ...]:
+        """The notes, and the totals of what the symbol, name and fill caps left out."""
+        out = list(self.notes)
+        if self.symbols_dropped:
+            out.append(f"at least {self.symbols_dropped} symbol or relocation entries not read: the budget of "
+                       f"{MAX_SYMBOLS} entries is spent")
+        if self.names_spent:
+            out.append(f"stopped reading symbol and section names after {self.names_total} characters (the names "
+                       "budget is spent); later symbols are missing")
+        if self.fill_dropped:
+            out.append(f"at least {self.fill_dropped} bytes of zero fill (.bss) not mapped: the fill is capped at "
+                       f"{MAX_FILL} bytes per segment and {MAX_TOTAL_FILL} per file")
+        return tuple(out)
 
     def body(self, data: bytes, offset: int, size: int, memsize: int) -> bytearray:
         """``size`` file bytes at ``offset``, zero-filled up to ``memsize`` (the fill is capped, not refused)."""
@@ -124,8 +156,10 @@ class _Budget:
         if len(chunk) > self.data_left:
             raise ParseError("the file maps more data than it holds", offset)
         self.data_left -= len(chunk)
-        fill = min(max(0, memsize - len(chunk)), MAX_FILL, self.fill_left)
+        wanted = max(0, memsize - len(chunk))
+        fill = min(wanted, MAX_FILL, self.fill_left)
         self.fill_left -= fill
+        self.fill_dropped += wanted - fill
         body = bytearray(chunk)
         body += bytes(fill)
         return body
@@ -134,15 +168,18 @@ class _Budget:
         """How many of ``wanted`` table entries may still be read."""
         allowed = max(0, min(wanted, self.symbols_left))
         self.symbols_left -= allowed
+        self.symbols_dropped += max(0, wanted - allowed)
         return allowed
 
     def name(self, table: _Strings, offset: int) -> Optional[str]:
         """:func:`_cstr`, charged to the names budget: ``None`` once a name does not fit (stop reading then)."""
         if self.names_left <= 0:
+            self.names_spent = True
             return None
         text = _cstr(table, offset)
         if len(text) > self.names_left:
             self.names_left = 0
+            self.names_spent = True
             return None
         self.names_left -= len(text)
         return text
@@ -150,19 +187,27 @@ class _Budget:
     def short_name(self, raw: bytes) -> Optional[str]:
         """A name stored in a header field (eight bytes at most), charged like :meth:`name`."""
         if self.names_left <= 0:
+            self.names_spent = True
             return None
         text = raw.rstrip(b"\x00").decode("utf-8", "replace")
         self.names_left -= len(text)
         return text
 
 
-def _kept(segments: List[_SEGMENT]) -> List[_SEGMENT]:
-    """The segments :class:`MemoryImage` keeps: sorted by address, overlaps and empty ones dropped."""
+def _kept(segments: List[_SEGMENT], budget: Optional[_Budget] = None) -> List[_SEGMENT]:
+    """The segments :class:`MemoryImage` keeps: sorted by address, overlaps and empty ones dropped.
+
+    A dropped overlapping segment is noted in ``budget``.
+    """
     kept: List[_SEGMENT] = []
+    dropped = 0
     for segment in sorted((s for s in segments if s[1]), key=lambda s: s[0]):
         if kept and segment[0] < kept[-1][0] + len(kept[-1][1]):
+            dropped += 1
             continue
         kept.append(segment)
+    if dropped and budget is not None:
+        budget.note(f"{dropped} segments that overlap another were not mapped")
     return kept
 
 
@@ -171,17 +216,26 @@ def load_raw(data: bytes) -> LoadedBinary:
 
 
 def load_binary(data: bytes) -> LoadedBinary:
-    """Map ``data`` by its format; files that are not ELF, PE or Mach-O (or are malformed) map raw."""
+    """Map ``data`` by its format; files that are not ELF, PE or Mach-O (or are malformed) map raw.
+
+    A malformed file that maps raw says so in :attr:`LoadedBinary.warnings`.
+    """
+    kind = ""
     try:
         if data[:4] == b"\x7fELF":
+            kind = "ELF"
             return load_elf(data)
         if data[:2] == b"MZ":
+            kind = "PE"
             return load_pe(data)
         if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
                         b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+            kind = "Mach-O"
             return load_macho(data)
-    except ParseError:
-        pass
+    except ParseError as exc:
+        raw = load_raw(data)
+        return LoadedBinary(raw.image, raw.sections, raw.symbols, raw.format, raw.arch,
+                            (f"{kind} parse failed ({exc}); mapped as raw bytes, without its sections and symbols",))
     return load_raw(data)
 
 
@@ -204,7 +258,7 @@ def load_elf(data: bytes) -> LoadedBinary:
         raise ParseError(f"program header entries of {phentsize} bytes are too small", 16)
     budget = _Budget(len(data))
     segments: List[_SEGMENT] = []
-    for index in range(min(phnum, MAX_HEADERS)):
+    for index in range(budget.headers("ELF program headers", phnum)):
         offset = phoff + index * phentsize
         if is64:
             p_type, p_flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, _align = _unpack(e + "IIQQQQQQ", data,
@@ -219,7 +273,7 @@ def load_elf(data: bytes) -> LoadedBinary:
     sections = _elf_sections(data, e, is64, shoff, shentsize, shnum, shstrndx, budget)
     if not segments:  # a relocatable object: lay the allocated sections out one after another
         sections, segments = _layout_object(data, sections, budget)
-    segments = _kept(segments)
+    segments = _kept(segments, budget)
     _elf_relocate(data, e, is64, machine, sections, segments, ptrsize, budget)
     regions = [Region(start, bytes(body), name, bool(flags & 4), bool(flags & 2), bool(flags & 1))
                for start, body, name, flags in segments]
@@ -227,7 +281,7 @@ def load_elf(data: bytes) -> LoadedBinary:
                   if s["flags"] & 2 and s["size"])
     symbols = _elf_symbols(data, e, is64, sections, e_type == 1, budget)
     return LoadedBinary(MemoryImage(regions, ptrsize=ptrsize, big_endian=big), hints, symbols, "elf",
-                        _ELF_MACHINES.get(machine, f"elf-{machine}"))
+                        _ELF_MACHINES.get(machine, f"elf-{machine}"), budget.warnings())
 
 
 def _elf_sections(data: bytes, e: str, is64: bool, shoff: int, shentsize: int, shnum: int,
@@ -237,7 +291,7 @@ def _elf_sections(data: bytes, e: str, is64: bool, shoff: int, shentsize: int, s
         return sections
     if shnum and shentsize < (64 if is64 else 40):
         raise ParseError(f"section header entries of {shentsize} bytes are too small", shoff)
-    for index in range(min(shnum, MAX_HEADERS)):
+    for index in range(budget.headers("ELF section headers", shnum)):
         offset = shoff + index * shentsize
         if is64:
             name, s_type, flags, addr, off, size, link, info, _align, entsize = _unpack(e + "IIQQQQIIQQ", data, offset)
@@ -363,7 +417,7 @@ def load_pe(data: bytes) -> LoadedBinary:
     hints = []
     table = optional + optsize
     section_starts = {}
-    for index in range(min(nsections, MAX_HEADERS)):
+    for index in range(budget.headers("PE section headers", nsections)):
         raw_name, vsize, va, raw_size, raw_ptr, _r, _l, _nr, _nl, flags = _unpack("<8sIIIIIIHHI", data,
                                                                                  table + index * 40)
         name = raw_name.rstrip(b"\x00").decode("utf-8", "replace")
@@ -379,13 +433,15 @@ def load_pe(data: bytes) -> LoadedBinary:
         hints.append(SectionHint(name, start, start + size))
     symbols = _coff_symbols(data, symtab, nsymbols, strings, section_starts, budget)
     return LoadedBinary(MemoryImage(regions, ptrsize=ptrsize), tuple(hints), symbols, "pe",
-                        _PE_MACHINES.get(machine, f"pe-{machine:#x}"))
+                        _PE_MACHINES.get(machine, f"pe-{machine:#x}"), budget.warnings())
 
 
 def _coff_symbols(data: bytes, symtab: int, count: int, strings: _Strings, section_starts: Dict[int, int],
                   budget: _Budget) -> Tuple[SymbolHint, ...]:
     symbols: List[SymbolHint] = []
     index = 0
+    if symtab and count > MAX_SYMBOLS:
+        budget.symbols_dropped += count - MAX_SYMBOLS
     while symtab and index < min(count, MAX_SYMBOLS):
         offset = symtab + index * 18
         if offset + 18 > len(data):
@@ -442,7 +498,7 @@ def load_macho(data: bytes, arch: Optional[str] = None) -> LoadedBinary:
     regions: List[Region] = []
     hints: List[SectionHint] = []
     symbols: Optional[Tuple[SymbolHint, ...]] = None
-    for _index in range(min(ncmds, MAX_HEADERS)):
+    for _index in range(budget.headers("Mach-O load commands", ncmds)):
         cmd, size = _unpack(e + "II", data, offset)
         if size < 8:
             raise ParseError("malformed load command", offset)
@@ -454,7 +510,8 @@ def load_macho(data: bytes, arch: Optional[str] = None) -> LoadedBinary:
             symbols = _macho_symbols(data, e, offset, is64, budget)
         offset += size
     return LoadedBinary(MemoryImage(regions, ptrsize=8 if is64 else 4, big_endian=e == ">"), tuple(hints),
-                        symbols or (), "macho", _MACHO_CPUS.get(cpu & 0xFFFFFFFF, f"macho-{cpu:#x}"))
+                        symbols or (), "macho", _MACHO_CPUS.get(cpu & 0xFFFFFFFF, f"macho-{cpu:#x}"),
+                        budget.warnings())
 
 
 def _macho_segment(data: bytes, e: str, offset: int, command_size: int, is64: bool,
@@ -470,7 +527,8 @@ def _macho_segment(data: bytes, e: str, offset: int, command_size: int, is64: bo
     segment = segname.rstrip(b"\x00").decode("utf-8", "replace")
     hints = []
     # the section headers follow the segment command inside it
-    for index in range(min(nsects, max(0, command_size - header) // section_size, MAX_HEADERS)):
+    for index in range(budget.headers("Mach-O section headers of a segment",
+                                      min(nsects, max(0, command_size - header) // section_size))):
         fields = _unpack(section_fmt, data, offset + header + index * section_size)
         sectname = fields[0].rstrip(b"\x00").decode("utf-8", "replace")
         owner = fields[1].rstrip(b"\x00").decode("utf-8", "replace") or segment
@@ -488,6 +546,8 @@ def _macho_symbols(data: bytes, e: str, offset: int, is64: bool, budget: _Budget
     _cmd, _size, symoff, nsyms, stroff, strsize = _unpack(e + "IIIIII", data, offset)
     strings = _Strings(data, stroff, strsize)
     entry = struct.Struct(e + ("IBBHQ" if is64 else "IBBHI"))
+    if nsyms > MAX_SYMBOLS:
+        budget.symbols_dropped += nsyms - MAX_SYMBOLS
     start, end = _span(data, symoff, min(nsyms, MAX_SYMBOLS) * entry.size)
     symbols = []
     for index in range((end - start) // entry.size):

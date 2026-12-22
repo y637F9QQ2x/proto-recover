@@ -23,7 +23,8 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.errors import AnalysisCancelled, ParseError
 from .core.locate import decode_at
-from .core.recover import RecoverOptions, Recovery, analyze_image, descriptor_set, export_plan, recover_one
+from .core.recover import RecoverOptions, Recovery, analyze_image, descriptor_set, descriptor_set_left_out, \
+    descriptor_set_warning, export_plan, recover_one
 from .core.report import export_json, markdown_report, md_escape, plaintext_report
 
 __all__ = ["MENU", "SETTINGS_GROUP", "DecodeTask", "ExportTask", "Options", "RecoverTask", "RemoveCommentsTask",
@@ -306,6 +307,8 @@ class RecoverTask(_Task):
         self.directory = directory
         self.summary: Optional[adapter.ApplySummary] = None
         self.written: List[str] = []
+        #: Why the written descriptor set lacks some files ("" when it has them all).
+        self.set_warning = ""
 
     def _run(self) -> None:
         recovery = self._analyze()
@@ -323,14 +326,17 @@ class RecoverTask(_Task):
             applied = self.summary.rows(apply)
         if self.directory is not None:
             self.written = self._write(recovery, Path(self.directory))
-        text = f"{_file_name(self.bv)}: {len(recovery.files)} protobuf descriptors"
+        at_least = "at least " if recovery.truncated else ""
+        text = f"{_file_name(self.bv)}: {at_least}{len(recovery.files)} protobuf descriptors"
         if self.directory is not None:
             text += f"; {len(self.written)} files written to {self.directory}"
         if self.directory is not None and not self.options.show_report:
             _notify(text + ".")  # without a report, say where the files went
         else:
             adapter.log("info", text)
-        self._report(recovery, applied=applied, exported=self.written)
+        exported = [f"{path} ({self.set_warning})" if path == DESCRIPTOR_SET_NAME and self.set_warning else path
+                    for path in self.written]
+        self._report(recovery, applied=applied, exported=exported)
         self.completed = True
 
     def _write(self, recovery: Recovery, directory: Path) -> List[str]:
@@ -345,6 +351,9 @@ class RecoverTask(_Task):
             self._check("writing the descriptor set")
             self._progress("Writing the descriptor set")
             outputs.append((DESCRIPTOR_SET_NAME, descriptor_set(recovery)))
+            self.set_warning = descriptor_set_warning(recovery)
+            if self.set_warning:
+                adapter.log("warn", self.set_warning)
             self._check("writing the JSON export")
             self._progress("Writing the JSON export")
             outputs.append((JSON_NAME, json_bytes(recovery)))
@@ -411,19 +420,24 @@ class ExportTask(_Task):
             return
         target = Path(self.path)
         self._check("exporting")
+        count, note = len(recovery.files), ""
         if target.suffix.lower() == ".json":
             self._progress("Writing the JSON export")
             data = json_bytes(recovery)
         else:
             self._progress("Writing the descriptor set")
             data = descriptor_set(recovery)
+            count -= len(descriptor_set_left_out(recovery))
+            note = descriptor_set_warning(recovery)
+            if note:
+                adapter.log("warn", note)
         self._check("writing the export")
         try:
             target.write_bytes(data)
         except OSError as exc:
             _notify(f"Could not write {target}: {exc}", level="error")
             return
-        _notify(f"Exported {len(recovery.files)} descriptors of {_file_name(self.bv)} to {target}.")
+        _notify(f"Exported {count} descriptors of {_file_name(self.bv)} to {target}." + (f" {note}." if note else ""))
         self.completed = True
 
 

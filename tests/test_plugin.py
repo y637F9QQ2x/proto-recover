@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import zlib
@@ -10,6 +11,7 @@ import pytest
 from proto_recover import plugin
 from proto_recover.core import errors, golang
 from proto_recover.core.descriptor import parse_descriptor_set
+from proto_recover.core.image import MemoryImage, Region
 
 from bnviews import view_from_fixture, view_from_image
 from protofixtures import GO_TRAP_BLOB, blob_bytes, expected, file, go_types_trap, golden
@@ -479,3 +481,54 @@ def test_write_errors_do_not_stop_the_command(tmp_path, monkeypatch):
     task = plugin.recover_files(view)
     assert task.completed and "fixtures/p3.proto" not in task.written
     assert any("could not write" in t for level, t, _g in bn.LOG if level == "error")
+
+
+def duplicate_name_view():
+    blobs = [file("x.proto", package=f"p{index}", syntax="proto3") for index in range(2)]
+    return view_from_image(MemoryImage([Region(0x1000, b"\x00" + b"\x00".join(blobs) + b"\x00")]))
+
+
+DUPLICATE_WARNING = "descriptor set: 1 files with a duplicate name were not included (protoc rejects duplicate names)"
+
+
+def test_files_left_out_of_the_written_descriptor_set_are_logged_and_reported(tmp_path):
+    view = duplicate_name_view()
+    bn.queue_response("get_directory_name_input", str(tmp_path))
+    task = plugin.recover_files(view)
+    assert task.completed and plugin.DESCRIPTOR_SET_NAME in task.written
+    assert len(parse_descriptor_set((tmp_path / plugin.DESCRIPTOR_SET_NAME).read_bytes())) == 1
+    assert any(level == "warn" and DUPLICATE_WARNING in t for level, t, _g in bn.LOG)
+    assert task.set_warning.startswith(DUPLICATE_WARNING)
+    report = bn.REPORTS[-1]
+    assert f"{plugin.DESCRIPTOR_SET_NAME} ({DUPLICATE_WARNING}" in report[3]
+    clean = view_from_image(MemoryImage([Region(0x1000, b"\x00" + file("y.proto", package="y") + b"\x00")]))
+    bn.LOG.clear()
+    bn.queue_response("get_directory_name_input", str(tmp_path / "clean"))
+    clean_task = plugin.recover_files(clean)
+    assert clean_task.completed and clean_task.set_warning == ""
+    assert not any("duplicate name" in t for _l, t, _g in bn.LOG)
+
+
+def test_exporting_a_descriptor_set_that_leaves_files_out_says_so(tmp_path):
+    view = duplicate_name_view()
+    target = tmp_path / "out.binpb"
+    bn.queue_response("get_save_filename_input", str(target))
+    task = plugin.export_descriptor_set(view)
+    assert task.completed and len(parse_descriptor_set(target.read_bytes())) == 1
+    assert any(level == "warn" and DUPLICATE_WARNING in t for level, t, _g in bn.LOG)
+    assert any("Exported 1 descriptors of" in t and DUPLICATE_WARNING in t for _l, t, _g in bn.LOG)
+    json_target = tmp_path / "out.json"
+    bn.LOG.clear()
+    bn.queue_response("get_save_filename_input", str(json_target))
+    assert plugin.export_descriptor_set(view).completed
+    assert len(json.loads(json_target.read_text(encoding="utf-8"))["files"]) == 2
+    assert not any("duplicate name" in t for _l, t, _g in bn.LOG)
+
+
+def test_the_summary_line_of_a_truncated_search_reads_at_least(monkeypatch):
+    view = duplicate_name_view()
+    real = plugin.Options.recover_options
+    monkeypatch.setattr(plugin.Options, "recover_options",
+                        lambda self: dataclasses.replace(real(self), max_blobs=1))
+    plugin.label_descriptors(view)
+    assert any(t.endswith(": at least 1 protobuf descriptors") for level, t, _g in bn.LOG if level == "info")

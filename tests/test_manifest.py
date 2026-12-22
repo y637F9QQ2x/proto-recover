@@ -94,7 +94,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.4"
+    assert VERSION_RE.match(version) and version == "1.0.5"
     from proto_recover import __version__
 
     assert __version__ == version

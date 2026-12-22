@@ -149,6 +149,8 @@ class LocateResult:
     found: Tuple[Found, ...]
     warnings: Tuple[str, ...]
     stats: Mapping[str, int]
+    #: The search stopped at a limit (a blob, message, decoding or stream budget), so there may be more.
+    truncated: bool = False
 
 
 def symbol_kind(name: str) -> Optional[str]:
@@ -381,6 +383,8 @@ class _Search:
                                       "inflated_bytes": 0, "decompressed_bytes": 0, "rejected_bytes": 0,
                                       "stream_input_bytes": 0}
         self.full = False
+        #: A limit stopped part of the search (every :meth:`warn` is about one).
+        self.truncated = False
         self.scan_work_left = options.scan_work_per_byte * image.size + options.scan_work_base
         self.stream_work_left = options.stream_work_per_byte * image.size + options.stream_work_base
         self.messages_left = options.max_total_messages
@@ -419,6 +423,8 @@ class _Search:
             self.progress(text)
 
     def warn(self, text: str) -> None:
+        """Note a limit that stopped part of the search (once per text)."""
+        self.truncated = True
         if text not in self.warnings:
             self.warnings.append(text)
 
@@ -683,7 +689,8 @@ def locate(image: MemoryImage, sections: Sequence[SectionHint] = (), symbols: Se
     found = sorted(search.found, key=lambda f: (f.address, f.inner_offset))
     stats = dict(search.stats)
     stats["blobs"] = len(found)
-    return LocateResult(tuple(found), tuple(search.warnings), stats)
+    return LocateResult(tuple(found), tuple(search.warnings), stats,
+                        search.truncated or search.full or search.exhausted)
 
 
 def unique_files(found: Iterable[Found]) -> List[Tuple[Found, List[Found]]]:

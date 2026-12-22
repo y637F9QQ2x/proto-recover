@@ -1615,3 +1615,88 @@ def test_each_export_of_the_cached_recovery_writes_the_same_files(monkeypatch):
     for _ in range(3):
         assert [(item.path, item.text) for item in export_plan(recovery)] == first
         assert recovery.registry.visibility_steps_left == left and recovery.registry.conflicts == conflicts
+
+
+# --------------------------------------------------------------------------- what the loader leaves out is reported
+
+
+def test_a_format_that_fails_to_parse_says_it_was_mapped_raw():
+    size = 0x10000
+    data = pe([(b".dup", size - 0x1000, size - 0x1000, 0x1000)] * 40, size=size)
+    binary = load_binary(data)
+    assert binary.format == "raw" and binary.symbols == () and binary.sections == ()
+    [warning] = binary.warnings
+    assert warning.startswith("PE parse failed (the file maps more data than it holds") and "mapped as raw" in warning
+    tiny = elf64([(1, 4, 0, 0x400000, 0x400000, 0, 16 << 20, 0x1000)] * 2, phentsize=0)
+    assert load_binary(tiny).warnings[0].startswith("ELF parse failed (program header entries of 0 bytes")
+    assert load_binary(b"\xcf\xfa\xed\xfe").warnings[0].startswith("Mach-O parse failed")
+    assert load_binary(b"no format at all").warnings == ()
+
+
+def test_header_tables_cut_at_the_header_cap_are_reported(monkeypatch):
+    monkeypatch.setattr(binfmt, "MAX_HEADERS", 2)
+    binary = load_binary(pe([(b".a", 0x100, 0, 0)] * 4))
+    assert binary.format == "pe" and len(binary.sections) == 2
+    assert "PE section headers truncated at 2 of 4" in binary.warnings
+    elf = load_binary(elf64([(1, 4, 0, 0x400000 + 0x1000 * i, 0, 0x40, 0x40, 0x1000) for i in range(3)]))
+    assert elf.format == "elf" and "ELF program headers truncated at 2 of 3" in elf.warnings
+    sections = elf64(shoff=64, shnum=3, body=bytes(64 * 3))
+    assert "ELF section headers truncated at 2 of 3" in load_binary(sections).warnings
+    empty = struct.pack("<II16sQQQQiiII", 0x19, 72, b"__X", 0, 0, 0, 0, 0, 0, 0, 0)
+    macho = load_binary(macho64([empty] * 3))
+    assert macho.format == "macho" and "Mach-O load commands truncated at 2 of 3" in macho.warnings
+    section = struct.pack("<16s16sQQIIIIIIII", b"__const", b"__TEXT", 0x1000, 8, 0, 0, 0, 0, 0, 0, 0, 0)
+    claims = struct.pack("<II16sQQQQiiII", 0x19, 72 + 3 * 80, b"__TEXT", 0x1000, 0x1000, 0, 0, 5, 5, 3, 0)
+    macho = load_binary(macho64([claims + section * 3]))
+    assert len(macho.sections) == 2 and "Mach-O section headers of a segment truncated at 2 of 3" in macho.warnings
+
+
+def test_symbols_and_names_past_their_budgets_are_reported(monkeypatch):
+    assert load_elf(elf_with_symbols(3, 5)).warnings == ()
+    monkeypatch.setattr(binfmt, "MAX_SYMBOLS", 7)
+    binary = load_elf(elf_with_symbols(3, 5))
+    assert len(binary.symbols) == 7
+    assert any(w.startswith("at least 8 symbol or relocation entries not read") for w in binary.warnings)
+    monkeypatch.setattr(binfmt, "MAX_SYMBOLS", 2_000_000)
+    monkeypatch.setattr(binfmt, "MIN_NAME_CHARS", 1000)
+    long = b"B" * (binfmt.MAX_STRING - 1)
+    count = 50
+    symoff = 0x400
+    macho = bytearray(macho64([struct.pack("<IIIIII", 0x2, 24, symoff, count, symoff + 16 * count, len(long) + 2)]))
+    macho += struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0x1000) * count + b"\x00" + long + b"\x00"
+    binary = load_macho(bytes(macho))
+    assert len(binary.symbols) < count
+    assert any("the names budget is spent" in w and "later symbols are missing" in w for w in binary.warnings)
+    monkeypatch.setattr(binfmt, "MAX_SYMBOLS", 3)
+    coff = bytearray(pe([(b".data", 0x100, 0, 0)]))
+    struct.pack_into("<II", coff, 0x4C, len(coff), 5)
+    coff += struct.pack("<8sIhHBB", b"sym", 0, 1, 0, 2, 0) * 5 + struct.pack("<I", 4)
+    binary = load_binary(bytes(coff))
+    assert binary.format == "pe" and len(binary.symbols) == 3
+    assert any(w.startswith("at least 2 symbol or relocation entries not read") for w in binary.warnings)
+    macho = bytearray(macho64([struct.pack("<IIIIII", 0x2, 24, symoff, 5, symoff + 16 * 5, 6)]))
+    macho += struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0x1000) * 5 + b"\x00sym\x00\x00"
+    binary = load_macho(bytes(macho))
+    assert len(binary.symbols) == 3
+    assert any(w.startswith("at least 2 symbol or relocation entries not read") for w in binary.warnings)
+
+
+def test_cut_zero_fill_and_dropped_overlapping_segments_are_reported(monkeypatch):
+    monkeypatch.setattr(binfmt, "MAX_FILL", 0x1000)
+    monkeypatch.setattr(binfmt, "MAX_TOTAL_FILL", 0x2800)
+    binary = load_binary(pe([(b".bss", 0x1800, 0, 0)] * 3))
+    # 0x1800 wanted three times: 0x1000, 0x1000 and 0x800 mapped, 0x2000 left out
+    assert any(w.startswith(f"at least {0x2000} bytes of zero fill (.bss) not mapped") for w in binary.warnings)
+    assert load_binary(pe([(b".bss", 0x800, 0, 0)])).warnings == ()
+    overlapping = elf64([(1, 4, 0, 0x400000, 0, 0x80, 0x80, 0x1000), (1, 4, 0, 0x400040, 0, 0x80, 0x80, 0x1000)])
+    binary = load_binary(overlapping)
+    assert len(binary.image.regions) == 1 and "1 segments that overlap another were not mapped" in binary.warnings
+
+
+def test_analyze_file_reports_what_the_loader_left_out(monkeypatch):
+    raw = blob_bytes(FIXTURE_FILES[0])
+    size = 0x10000
+    data = bytearray(pe([(b".dup", size - 0x1000, size - 0x1000, 0x1000)] * 40, size=size))
+    data[0x3000:0x3000 + len(raw)] = raw
+    recovery = recover_module.analyze_file(bytes(data))
+    assert recovery.files and recovery.warnings[0].startswith("PE parse failed")

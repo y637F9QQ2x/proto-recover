@@ -14,7 +14,7 @@ core is used without Binary Ninja::
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import cpp
@@ -36,7 +36,8 @@ from .wire import len_field
 
 __all__ = [
     "FLAVORS", "CppTable", "ExportFile", "RecoverOptions", "RecoveredFile", "Recovery", "analyze_file",
-    "analyze_image", "blob_label", "descriptor_set", "export_plan", "recover_one", "relate", "safe_relative_path",
+    "analyze_image", "blob_label", "descriptor_set", "descriptor_set_left_out", "descriptor_set_warning", "export_plan",
+    "recover_one", "relate", "safe_relative_path",
 ]
 
 FLAVOR_CPP = "cpp"
@@ -87,6 +88,8 @@ class CppTable:
     table: TableMatch
     symbol: str
     instances: Tuple[InstanceLabel, ...]
+    #: The default instances were not named because the label budget of the analysis was spent.
+    labels_capped: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +140,8 @@ class Recovery:
     warnings: Tuple[str, ...] = ()
     stats: Mapping[str, int] = field(default_factory=dict)
     go_binary: bool = False
+    #: The search stopped at a limit, so there may be more descriptors than :attr:`files` lists.
+    truncated: bool = False
 
     @property
     def empty(self) -> bool:
@@ -222,7 +227,7 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
         hints = [h for h in runtime_hints(image, tick=tick) if h.runtime == "pyinstaller"]
     stats = dict(located.stats)
     stats["files"] = len(files)
-    return Recovery(tuple(files), registry, tuple(hints), tuple(warnings), stats, go)
+    return Recovery(tuple(files), registry, tuple(hints), tuple(warnings), stats, go, located.truncated)
 
 
 def _check_cancel(should_cancel: Cancel) -> None:
@@ -231,25 +236,27 @@ def _check_cancel(should_cancel: Cancel) -> None:
 
 
 def _instances(image: MemoryImage, found: Found, table: TableMatch, label_cache: Dict,
-               tick: Optional[Callable[[], None]] = None) -> Tuple[InstanceLabel, ...]:
+               tick: Optional[Callable[[], None]] = None) -> Tuple[Tuple[InstanceLabel, ...], bool]:
     """The default instances ``table`` lists, named once per (file, array, count) across one analysis.
 
     Crafted tables can share one array of up to a million instances; past
-    :data:`~.cpp.MAX_INSTANCE_LABELS` names in all, tables get none.
-    ``tick`` is the cancellation poll of the naming loop.
+    :data:`~.cpp.MAX_INSTANCE_LABELS` names in all, tables get none (the
+    second item, ``capped``, says so).  ``tick`` is the cancellation poll of
+    the naming loop.
     """
     key = (id(found.file), table.instances, table.num_messages)
     cached = label_cache.get(key)
     if cached is not None:
         return cached
-    if label_cache.get("used", 0) + table.num_messages > cpp.MAX_INSTANCE_LABELS:
+    capped = label_cache.get("used", 0) + table.num_messages > cpp.MAX_INSTANCE_LABELS
+    if capped:
         labels: Tuple[InstanceLabel, ...] = ()
         label_cache["capped"] = True
     else:
         labels = tuple(instance_labels(image, found.file, table, tick))
         label_cache["used"] = label_cache.get("used", 0) + len(labels)
-    label_cache[key] = labels
-    return labels
+    label_cache[key] = (labels, capped)
+    return labels, capped
 
 
 def _label_warnings(label_cache: Mapping) -> List[str]:
@@ -291,8 +298,8 @@ def relate(image: MemoryImage, found: Found, copies: Sequence[Found], registry: 
             known = pointers.get(copy.address, ()) if pointers is not None else None
             for table in find_tables(image, copy.address, copy.size, copy.name, refs, pointers=known):
                 _check_cancel(should_cancel)
-                tables.append(CppTable(table, table_symbol(copy.name),
-                                       _instances(image, found, table, label_cache, tick)))
+                labels, capped = _instances(image, found, table, label_cache, tick)
+                tables.append(CppTable(table, table_symbol(copy.name), labels, capped))
     flavor = _flavor(found, copies, tables, go)
     go_types = None
     if options.tables and flavor == FLAVOR_GO:
@@ -332,8 +339,11 @@ def analyze_file(data: bytes, options: RecoverOptions = RecoverOptions(), *, pro
                  should_cancel: Cancel = None) -> Recovery:
     """:func:`analyze_image` for an ELF, PE or Mach-O file (anything else is searched as raw bytes)."""
     binary = load_binary(data)
-    return analyze_image(binary.image, binary.sections, binary.symbols, options, progress=progress,
-                         should_cancel=should_cancel)
+    recovery = analyze_image(binary.image, binary.sections, binary.symbols, options, progress=progress,
+                             should_cancel=should_cancel)
+    if binary.warnings:  # what the loader left out comes first: it can explain what the search missed
+        recovery = replace(recovery, warnings=tuple(binary.warnings) + recovery.warnings)
+    return recovery
 
 
 # --------------------------------------------------------------------------- output
@@ -488,10 +498,40 @@ def _ordered(files: Sequence[RecoveredFile]) -> List[RecoveredFile]:
     return order
 
 
+def _set_files(recovery: Recovery, include_well_known: bool) -> List[RecoveredFile]:
+    return [f for f in recovery.files if include_well_known or not well_known(f.name)]
+
+
 def descriptor_set(recovery: Recovery, *, include_well_known: bool = True) -> bytes:
     """A serialized ``FileDescriptorSet`` of the recovered files (dependencies first).
 
     It works with ``protoc --descriptor_set_in`` and ``protoc --decode``.
+    It holds one file per name (protoc rejects duplicate names): the files
+    :func:`descriptor_set_left_out` lists are not in it.
     """
-    files = [f for f in recovery.files if include_well_known or not well_known(f.name)]
-    return b"".join(len_field(1, item.found.data) for item in _ordered(files))
+    return b"".join(len_field(1, item.found.data) for item in _ordered(_set_files(recovery, include_well_known)))
+
+
+def descriptor_set_left_out(recovery: Recovery, *, include_well_known: bool = True) -> List[RecoveredFile]:
+    """The files :func:`descriptor_set` leaves out: every one whose name an earlier file already has."""
+    first: Dict[str, RecoveredFile] = {}
+    files = _set_files(recovery, include_well_known)
+    for item in files:
+        first.setdefault(item.name, item)
+    return [item for item in files if first[item.name] is not item]
+
+
+#: Names of left-out files listed in :func:`descriptor_set_warning`.
+MAX_LEFT_OUT_NAMES = 10
+
+
+def descriptor_set_warning(recovery: Recovery, *, include_well_known: bool = True) -> str:
+    """The warning to give with :func:`descriptor_set` output, or ``""`` when no file was left out."""
+    left_out = descriptor_set_left_out(recovery, include_well_known=include_well_known)
+    if not left_out:
+        return ""
+    names = sorted({item.name for item in left_out})
+    shown = ", ".join(repr(name[:256]) for name in names[:MAX_LEFT_OUT_NAMES])
+    more = f" and {len(names) - MAX_LEFT_OUT_NAMES} more" if len(names) > MAX_LEFT_OUT_NAMES else ""
+    return (f"descriptor set: {len(left_out)} files with a duplicate name were not included (protoc rejects "
+            f"duplicate names): {shown}{more}")
