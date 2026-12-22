@@ -532,3 +532,19 @@ def test_the_summary_line_of_a_truncated_search_reads_at_least(monkeypatch):
                         lambda self: dataclasses.replace(real(self), max_blobs=1))
     plugin.label_descriptors(view)
     assert any(t.endswith(": at least 1 protobuf descriptors") for level, t, _g in bn.LOG if level == "info")
+
+
+def test_what_the_view_left_out_leads_the_warnings(monkeypatch):
+    from proto_recover.core import binfmt
+
+    monkeypatch.setattr(binfmt, "MAX_FILL", 0x100)
+    blob = file("a.proto", package="p", syntax="proto3")
+    flags = bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable
+    data = bytes(16) + blob + bytes(16)
+    view = bn.BinaryView(data, start=0x1000, segments=[bn.Segment(0x1000, 0x10000, flags, data_length=len(data))],
+                         filename="/x/bss.bin")
+    task = plugin.show_report_command(view)
+    assert task.completed and len(task.recovery.files) == 1
+    assert task.recovery.warnings[0].startswith("at least ") and "zero fill (.bss) not mapped" in \
+        task.recovery.warnings[0]
+    assert "zero fill (.bss) not mapped" in bn.REPORTS[-1][2]

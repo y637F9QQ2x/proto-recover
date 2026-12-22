@@ -18,6 +18,7 @@ def image(*chunks: bytes) -> MemoryImage:
     ("swift-protobuf", [b"SwiftProtobuf"]),
     ("objc-protobuf", [b"GPBMessage"]),
     ("pyinstaller", [b"MEI\x0c\x0b\x0a\x0b\x0e"]),
+    ("google-protobuf-dotnet", [b"Google.Protobuf.Reflection", b"FromBase64String"]),
 ])
 def test_each_runtime_is_recognized(runtime, markers):
     hints = runtime_hints(image(*markers))
@@ -35,3 +36,11 @@ def test_thresholds_and_extra_buffers():
 def test_runtime_table_shape():
     for runtime, markers, needed, explanation in RUNTIMES:
         assert markers and 1 <= needed <= len(markers) and explanation.endswith(".")
+
+
+def test_dotnet_hint_needs_both_markers():
+    assert runtime_hints(image(b"Google.Protobuf")) == []
+    assert runtime_hints(image(b"FromBase64String")) == []
+    [hint] = runtime_hints(image(b"Google.Protobuf", b"FromBase64String"))
+    assert hint.runtime == "google-protobuf-dotnet" and hint.evidence == ("Google.Protobuf", "FromBase64String")
+    assert "base64" in hint.explanation

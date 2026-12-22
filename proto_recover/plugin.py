@@ -267,11 +267,13 @@ class _Task(bn.BackgroundTaskThread):
         recovery = cached_recovery(self.bv, self.options)
         if recovery is None:
             self._progress("Reading the view")
-            image = adapter.image_from_view(self.bv)
+            image, notes = adapter.image_and_notes_from_view(self.bv)
             recovery = analyze_image(image, adapter.section_hints(self.bv),
                                      adapter.symbol_hints(self.bv, self._cancelled), self.options.recover_options(),
                                      progress=self._progress, should_cancel=self._cancelled,
                                      data_refs=adapter.data_refs(self.bv))
+            if notes:  # what the view left out comes first: it can explain what the search missed
+                recovery = dataclasses.replace(recovery, warnings=tuple(notes) + recovery.warnings)
             _cache(self.bv, self.options, recovery)
         for warning in recovery.warnings:
             adapter.log("warn", warning)

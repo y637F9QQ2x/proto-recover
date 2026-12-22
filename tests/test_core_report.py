@@ -216,3 +216,37 @@ def test_tables_whose_instances_were_not_named_say_so(monkeypatch):
     entries = export_json(capped)["files"][0]["cpp_tables"]
     assert [e["default_instances_capped"] for e in entries] == [True] * tables
     assert export_json(named)["files"][0]["cpp_tables"][0]["default_instances_capped"] is False
+
+
+def conflicting(short: str, long_: str, count: int, packages=("q", "q")) -> bytes:
+    names = [message(f"M{i}") for i in range(count)]
+    first = file(short, package=packages[0], syntax="proto3", messages=names)
+    second = file(long_, package=packages[1], syntax="proto3", messages=names)
+    return first + b"\x00" + second
+
+
+def test_many_conflicts_of_one_file_pair_are_summed_up_in_reports():
+    recovery = analyze_image(MemoryImage([Region(0, conflicting("a/x.proto", "b/x.proto", 7))]))
+    per_name = [w for w in recovery.warnings if " is defined in " in w]
+    assert len(per_name) == 7  # the analysis, the log and the JSON export keep every line
+    assert export_json(recovery)["warnings"] == list(recovery.warnings)
+    text = markdown_report(recovery, "t", "app")
+    assert "7 names are defined in a/x.proto and b/x.proto, such as q.M0, q.M1, q.M2 and more" in text
+    assert "q.M3 is defined in" not in text and "expected" not in text
+    plain = plaintext_report(recovery, "t", "app")
+    assert "7 names are defined in a/x.proto and b/x.proto" in plain and "q.M3 is defined in" not in plain
+    few = analyze_image(MemoryImage([Region(0, conflicting("a/x.proto", "b/x.proto", 5))]))
+    assert sum(" is defined in " in line for line in markdown_report(few, "t", "app").split("\n")) == 5
+
+
+def test_a_short_name_copy_of_a_protoc_file_is_marked_expected():
+    recovery = analyze_image(MemoryImage([Region(0, conflicting("x.proto", "google/protobuf/x.proto", 6))]))
+    text = plaintext_report(recovery, "t", "app")
+    assert "(expected: x.proto is a copy of google/protobuf/x.proto under a shorter name)" in text
+    reverse = analyze_image(MemoryImage([Region(0, conflicting("google/protobuf/x.proto", "x.proto", 6))]))
+    assert "(expected: x.proto is a copy of google/protobuf/x.proto" in plaintext_report(reverse, "t", "app")
+    other = analyze_image(MemoryImage([Region(0, conflicting("x.proto", "google/protobuf/x.proto", 6,
+                                                             ("q", "r")))]))
+    assert "expected" not in plaintext_report(other, "t", "app")  # different packages: no conflict to explain
+    deeper = analyze_image(MemoryImage([Region(0, conflicting("d/x.proto", "google/protobuf/d/x.proto", 6))]))
+    assert "expected" not in plaintext_report(deeper, "t", "app")

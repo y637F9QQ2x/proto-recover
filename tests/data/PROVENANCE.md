@@ -59,6 +59,15 @@ linker or runtime library contributed a byte.
 | `go` | A static x86-64 Go executable as protoc-gen-go v1.36.12 code builds: `rawDesc` string constants back to back with other string data, and `goTypes` slices whose type descriptors carry Go kinds. It also holds a minimal descriptor named `google/protobuf/empty.proto`, written for these tests, to stand for protoc's own files. |
 | `golegacy` | A static x86-64 Go executable with golang/protobuf v1's gzipped `fileDescriptor_e536998f61b2aaca` byte slice for `legacy.proto`. |
 
+Three test modules build further synthetic images the same way, from descriptors
+written in the tests themselves:
+
+| Module | What it lays out |
+|---|---|
+| `tests/test_core_msvc_layouts.py` | PE32 and PE32+ images laid out the way MSVC places protoc's C++ output: the descriptor in `.rdata`, the `DescriptorTable` in `.data` (in the member order of protobuf 3.15 and later, or of 3.12 to 3.14, read from the public `generated_message_reflection.h` of those releases), default instances in `.bss` whose vtable pointers are zero in the file, and in one variant an object with a vtable preceded by a CompleteObjectLocator. It pins today's behaviour (count-based names, no RTTI read from such objects); it makes no claim of MSVC RTTI support. |
+| `tests/test_core_go_ties.py` | Go images with several `goTypes` slices of one shape and type descriptors whose `str` offsets lead to Go name records (varint and two-byte lengths), laid out from the public Go runtime type layout. |
+| `tests/test_core_report.py`, `tests/test_adapter.py` | Small raw images and fake views (name conflicts between two files, unbacked segments). |
+
 The builders record three kinds of facts about the fixture files, read from
 the output of the toolchains named above: the descriptor bytes (the sets
 above), the order in which protoc's C++ generator lists the default instances

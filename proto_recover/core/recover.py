@@ -24,8 +24,8 @@ from .cpp import MAX_POINTERS, InstanceLabel, TableMatch, filename_identifier, f
 from .descriptor import file_counts, file_syntax, well_known
 from .emit import EmitOptions, RenderedFile, render_file
 from .errors import AnalysisCancelled, cancel_poll
-from .golang import GoTypesBudget, GoTypesMatch, go_import_path, go_types_layout, go_types_var, legacy_var, \
-    match_go_types, raw_desc_var
+from .golang import GoTypesBudget, GoTypesMatch, GoTypesState, go_import_path, go_type_names, go_types_layout, \
+    go_types_var, legacy_var, match_go_types_explained, raw_desc_var
 from .hints import Hint, runtime_hints
 from .image import MemoryImage, SectionHint, SymbolHint, find
 from .locate import METHOD_GZIP, METHOD_LABELS, METHOD_MARSHAL, METHOD_SECTION, METHOD_ZLIB, Found, \
@@ -107,6 +107,8 @@ class RecoveredFile:
     go_types: Optional[GoTypesMatch] = None
     go_types_label: str = ""
     conflict: bool = False
+    #: Why no goTypes table was labeled for a Go file whose layout has types (``""`` when one was, or none is due).
+    go_types_miss: str = ""
 
     @property
     def name(self) -> str:
@@ -209,6 +211,7 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
         pointers = image.pointer_index(addresses, limit=MAX_POINTERS, tick=tick)
     go_cache: Dict = {}
     go_budget = GoTypesBudget()
+    go_state = GoTypesState()
     label_cache: Dict = {}
     files: List[RecoveredFile] = []
     for index, (found, copies) in enumerate(groups):
@@ -218,7 +221,9 @@ def analyze_image(image: MemoryImage, sections: Sequence[SectionHint] = (), symb
             progress(f"Relating descriptors to code ({index}/{len(groups)})")
         files.append(relate(image, found, copies, registry, go=go, options=options, data_refs=data_refs,
                             conflict=names[found.name] > 1, pointers=pointers, go_cache=go_cache,
-                            label_cache=label_cache, should_cancel=should_cancel, go_budget=go_budget))
+                            label_cache=label_cache, should_cancel=should_cancel, go_budget=go_budget,
+                            go_state=go_state))
+    _settle_go_ties(image, files, go_cache, go_budget, go_state, should_cancel)
     warnings = list(located.warnings) + _label_warnings(label_cache) + _go_warnings(go_budget) + registry.conflicts
     hints: List[Hint] = []
     if not files:
@@ -265,6 +270,25 @@ def _label_warnings(label_cache: Mapping) -> List[str]:
     return [f"stopped naming default instances after {label_cache.get('used', 0)} labels"]
 
 
+def _settle_go_ties(image: MemoryImage, files: List[RecoveredFile], cache: Dict, budget: GoTypesBudget,
+                    state: GoTypesState, should_cancel: Cancel) -> None:
+    """Try the tied goTypes tables again once every file was matched: a later file may have shown where the Go
+    type names are (see :class:`~.golang.GoTypesState`)."""
+    if state.types_base is None and not state.anchors:
+        return
+    for index, item in enumerate(files):
+        if item.go_types is None and item.go_types_miss.startswith("ambiguous"):
+            _check_cancel(should_cancel)
+            layout = go_types_layout(item.file)
+            match, miss = match_go_types_explained(image, layout, cache, should_cancel=should_cancel, budget=budget,
+                                                   names=go_type_names(item.file, layout), state=state)
+            if match is not None:
+                files[index] = replace(item, go_types=match, go_types_label=_go_types_label(item.file),
+                                       go_types_miss="")
+            else:
+                files[index] = replace(item, go_types_miss=miss)
+
+
 def _go_warnings(budget: GoTypesBudget) -> List[str]:
     if not budget.capped:
         return []
@@ -275,14 +299,16 @@ def relate(image: MemoryImage, found: Found, copies: Sequence[Found], registry: 
            options: RecoverOptions = RecoverOptions(), data_refs: DataRefs = None,
            conflict: bool = False, pointers: Optional[Mapping[int, Sequence[int]]] = None,
            go_cache: Optional[Dict] = None, label_cache: Optional[Dict] = None,
-           should_cancel: Cancel = None, go_budget: Optional[GoTypesBudget] = None) -> RecoveredFile:
+           should_cancel: Cancel = None, go_budget: Optional[GoTypesBudget] = None,
+           go_state: Optional[GoTypesState] = None) -> RecoveredFile:
     """Classify one descriptor and find the C++ or Go tables generated next to it.
 
     ``pointers`` (:meth:`MemoryImage.pointer_index` of the copies' addresses),
     ``go_cache`` and ``label_cache`` (each shared by the calls for one
     image) save searching the image again for every descriptor of a large
     binary; ``go_budget`` (also shared) bounds the goTypes element checks of
-    the whole analysis.  ``should_cancel`` is asked per copy, per table and
+    the whole analysis and ``go_state`` (also shared) keeps what settles ties
+    between goTypes tables.  ``should_cancel`` is asked per copy, per table and
     during the goTypes search.
     """
     if label_cache is None:
@@ -302,15 +328,19 @@ def relate(image: MemoryImage, found: Found, copies: Sequence[Found], registry: 
                 tables.append(CppTable(table, table_symbol(copy.name), labels, capped))
     flavor = _flavor(found, copies, tables, go)
     go_types = None
+    miss = ""
     if options.tables and flavor == FLAVOR_GO:
-        go_types = match_go_types(image, go_types_layout(found.file), go_cache, should_cancel=should_cancel,
-                                  budget=go_budget)
+        layout = go_types_layout(found.file)
+        go_types, miss = match_go_types_explained(image, layout, go_cache, should_cancel=should_cancel,
+                                                  budget=go_budget, names=go_type_names(found.file, layout),
+                                                  state=go_state)
     return RecoveredFile(
         found=found, copies=tuple(copies), flavor=flavor, label=blob_label(found.file, flavor),
         counts=file_counts(found.file), missing=tuple(registry.missing_dependencies(found.name, found.file)),
         aliases=tuple(registry.aliased_dependencies(found.name, found.file)),
         cpp_tables=tuple(tables), go_types=go_types,
-        go_types_label=_go_types_label(found.file) if go_types is not None else "", conflict=conflict)
+        go_types_label=_go_types_label(found.file) if go_types is not None else "", conflict=conflict,
+        go_types_miss=miss)
 
 
 def recover_one(image: MemoryImage, found: Found, sections: Sequence[SectionHint] = (),

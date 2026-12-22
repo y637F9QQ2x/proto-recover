@@ -100,3 +100,23 @@ def test_builtins_cover_protoc_files_unless_recovered():
     reg = Registry([own])
     assert not reg.find("google.protobuf.Timestamp").builtin and reg.find("google.protobuf.Timestamp.seconds")
     assert reg.find("google.protobuf.Any").builtin
+
+
+def test_conflict_records_follow_the_listed_conflicts(monkeypatch):
+    from proto_recover.core import registry as registry_module
+
+    reg = Registry([decoded(file("a.proto", package="p", messages=[message("M"), message("N")])),
+                    decoded(file("b.proto", package="p", messages=[message("M"), message("N")]))], builtins=False)
+    assert reg.conflict_records == [("p.M is defined in a.proto and b.proto", "p.M", "a.proto", "b.proto"),
+                                    ("p.N is defined in a.proto and b.proto", "p.N", "a.proto", "b.proto")]
+    assert reg.add_file(decoded(file("a.proto", package="q"))) is False
+    assert len(reg.conflict_records) == 2  # only "defined in two files" conflicts have a record
+    monkeypatch.setattr(registry_module, "MAX_CONFLICTS", 1)
+    capped = Registry([decoded(file("a.proto", package="p", messages=[message("M"), message("N")])),
+                       decoded(file("b.proto", package="p", messages=[message("M"), message("N")]))], builtins=False)
+    assert len(capped.conflicts) == 2 and capped.conflicts[-1].startswith("more conflicts follow")
+    assert [r[1] for r in capped.conflict_records] == ["p.M"]  # a conflict that is not listed has no record
+    long_name = "L" * 1200
+    cut = Registry([decoded(file("a.proto", package="p", messages=[message(long_name)])),
+                    decoded(file("b.proto", package="p", messages=[message(long_name)]))], builtins=False)
+    assert cut.conflict_records[0][0] == cut.conflicts[0] and cut.conflicts[0].endswith("...")

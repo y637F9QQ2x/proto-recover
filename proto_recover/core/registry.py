@@ -106,6 +106,8 @@ class Registry:
         self.files: Dict[str, Message] = {}
         self.symbols: Dict[str, Symbol] = {}
         self.conflicts: List[str] = []
+        #: ``(text in conflicts, full name, first file, other file)`` of each listed "defined in two files" conflict.
+        self.conflict_records: List[Tuple[str, str, str, str]] = []
         self._extensions: Optional[Dict[Tuple[str, int], List[Symbol]]] = None
         self._first_extensions: Optional[Dict[Tuple[str, int], Symbol]] = None
         self._aliases: Dict[str, Optional[str]] = {}
@@ -130,11 +132,15 @@ class Registry:
             self._add_builtins()
 
     # -- building
-    def _conflict(self, text: str) -> None:
+    def _conflict(self, text: str) -> Optional[str]:
+        """List ``text`` (cut to 1000 characters) while fewer than :data:`MAX_CONFLICTS` are listed; the text listed."""
         if len(self.conflicts) < MAX_CONFLICTS:
-            self.conflicts.append(text if len(text) <= 1000 else text[:1000] + "...")  # names can be huge
-        elif len(self.conflicts) == MAX_CONFLICTS:
+            shown = text if len(text) <= 1000 else text[:1000] + "..."  # names can be huge
+            self.conflicts.append(shown)
+            return shown
+        if len(self.conflicts) == MAX_CONFLICTS:
             self.conflicts.append(f"more conflicts follow; only the first {MAX_CONFLICTS} are listed")
+        return None
 
     def _store(self, symbol: Symbol) -> None:
         """Index ``symbol`` by its full name and in the tree of name components."""
@@ -156,7 +162,9 @@ class Registry:
         existing = self.symbols.get(full)
         if existing is not None:
             if not (existing.kind == PACKAGE and kind == PACKAGE):
-                self._conflict(f"{full} is defined in {existing.file} and {file}")
+                shown = self._conflict(f"{full} is defined in {existing.file} and {file}")
+                if shown is not None:
+                    self.conflict_records.append((shown, full, existing.file, file))
             return
         self._store(Symbol(full, kind, file, node))
 

@@ -510,3 +510,77 @@ def test_removing_many_address_comments_polls_and_reports_progress():
     assert adapter.remove_comments(view, progress=messages.append, cancelled=lambda: False) == count
     assert messages == [f"Removing comments ({index * adapter._FLUSH_POLL}/{count} addresses)" for index in (1, 2, 3)]
     assert view.comments == {address: f"mine {address}" for address in range(count)}
+
+
+def test_view_notes_say_what_the_image_left_out(monkeypatch):
+    view = view_from_fixture("cpp36")
+    image, notes = adapter.image_and_notes_from_view(view)
+    assert notes == [] and [r.start for r in image.regions] == [r.start for r in adapter.image_from_view(view).regions]
+    capped, notes = adapter.image_and_notes_from_view(view, max_bytes=10)
+    assert capped.regions == () and len(notes) == len(view.segments)
+    assert all("is not searched" in note for note in notes)
+    monkeypatch.setattr(binfmt, "MAX_FILL", 0x1000)
+    monkeypatch.setattr(binfmt, "MAX_TOTAL_FILL", 0x2800)
+    flags = bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable
+    big = bn.BinaryView(b"\x01" * 0x4000, start=0,
+                        segments=[bn.Segment(index * 0x2000, 0x10000, flags, data_length=0x10) for index in range(2)])
+    _image, notes = adapter.image_and_notes_from_view(big)
+    dropped = 2 * (0x10000 - 0x10) - 0x2000
+    assert notes == [f"at least {dropped} bytes of zero fill (.bss) not mapped: the fill is capped at 4096 bytes per "
+                     "segment and 10240 per view"]
+    assert any(note in t for _l, t, _g in bn.LOG for note in notes)
+
+
+def test_symbols_are_listed_per_segment_window(monkeypatch):
+    view = view_from_fixture("cpp36")
+    calls = []
+    real = view.get_symbols
+
+    def ranged(start=None, length=None, namespace=None):
+        calls.append((start, length))
+        return real(start, length)
+
+    monkeypatch.setattr(view, "get_symbols", ranged)
+    monkeypatch.setattr(adapter, "SYMBOL_WINDOW", 0x100)
+    symbols = adapter.symbol_hints(view)
+    assert symbols and all(start is not None for start, _length in calls)  # never the whole list at once
+    assert all(length <= 0x100 for _start, length in calls)
+    assert sum(length for _start, length in calls) == sum(s.end - s.start for s in view.segments)
+    windows = len(calls)
+    polls = []
+    adapter.symbol_hints(view, lambda: polls.append(1) or False)
+    assert len(polls) >= windows  # once per window at least
+    calls.clear()
+    asked = []
+    with pytest.raises(AnalysisCancelled):
+        adapter.symbol_hints(view, lambda: asked.append(1) or len(asked) > 3)
+    assert 0 < len(calls) < windows  # stopped between two windows, long before the last
+
+
+def test_symbols_seen_by_two_windows_are_given_once_and_old_apis_fall_back():
+    class Overlapping:
+        segments = [bn.Segment(0x1000, 0x100), bn.Segment(0x1080, 0x100)]
+
+        def get_symbols(self, start=None, length=None):
+            symbol = bn.CoreSymbol(bn.SymbolType.DataSymbol, 0x1090, "descriptor_table_protodef_a_2eproto")
+            return [symbol] if start is None or start <= 0x1090 < start + length else []
+
+    assert [s.address for s in adapter.symbol_hints(Overlapping())] == [0x1090]
+
+    class Unranged:
+        segments = [bn.Segment(0x1000, 0x100)]
+
+        def get_symbols(self):
+            return [bn.CoreSymbol(bn.SymbolType.DataSymbol, 0x1000, "x.file_a_proto_rawDesc")]
+
+    assert [s.name for s in adapter.symbol_hints(Unranged())] == ["x.file_a_proto_rawDesc"]
+
+    class BrokenLater:
+        segments = [bn.Segment(0x1000, 0x100), bn.Segment(0x2000, 0x100)]
+
+        def get_symbols(self, start=None, length=None):
+            if start == 0x2000:
+                raise TypeError("bad symbol")
+            return [bn.CoreSymbol(bn.SymbolType.DataSymbol, 0x1000, "x.file_a_proto_rawDesc")]
+
+    assert adapter.symbol_hints(BrokenLater()) == []  # a failure after the windows worked is logged, not retried

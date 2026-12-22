@@ -2,9 +2,10 @@
 
 Several protobuf runtimes never embed serialized ``FileDescriptorProto``
 blobs: the C++ lite runtime (``optimize_for = LITE_RUNTIME``), nanopb,
-protobuf-c, Rust's prost and Swift/Objective-C generated code.  When the
-search finds nothing, these fingerprints let the report say which one is
-present instead of failing silently.
+protobuf-c, Rust's prost and Swift/Objective-C generated code; C#
+(Google.Protobuf) code keeps them as base64 text the search cannot read.
+When the search finds nothing, these fingerprints let the report say which
+one is present instead of failing silently.
 """
 
 from __future__ import annotations
@@ -44,6 +45,9 @@ RUNTIMES: Tuple[Tuple[str, Tuple[bytes, ...], int, str], ...] = (
      "Swift protobuf code keeps field names in _NameMap tables, not descriptors."),
     ("objc-protobuf", (b"GPBMessage", b"GPBDescriptor"), 1,
      "Objective-C protobuf code describes messages with GPBMessageDescription structures, not descriptors."),
+    ("google-protobuf-dotnet", (b"Google.Protobuf", b"FromBase64String"), 2,
+     "C# Google.Protobuf code embeds each descriptor as base64 text in the assembly's user strings (UTF-16) and "
+     "decodes it with Convert.FromBase64String at run time; that text is not searched."),
     ("pyinstaller", (b"MEI\x0c\x0b\x0a\x0b\x0e", b"PyInstaller", b"pyi-runtime-tmpdir"), 1,
      "A PyInstaller bundle keeps compiled *_pb2 modules zlib-compressed; descriptors are found only while the "
      "compressed-stream search is enabled."),

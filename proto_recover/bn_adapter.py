@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import binaryninja as bn
 
 from .core import binfmt
+from .core.cpp import LAYOUT_3_15
 from .core.errors import AnalysisCancelled
 from .core.image import MemoryImage, Region, SectionHint, SymbolHint
 from .core.locate import symbol_kind
@@ -18,8 +19,9 @@ from .core.report import (COMMENT_PREFIX, METADATA_FORMAT, METADATA_VERSION, blo
 
 __all__ = [
     "LEGACY_METADATA_KEY", "LOGGER_NAME", "METADATA_KEY", "TYPE_SOURCE", "ApplyOptions", "ApplySummary",
-    "apply_recovery", "data_refs", "image_from_view", "log", "merge_comment", "migrate_state", "remove_comments",
-    "section_hints", "show_message", "show_report", "stored_state", "symbol_hints", "ui_enabled", "view_arch",
+    "apply_recovery", "data_refs", "image_and_notes_from_view", "image_from_view", "log", "merge_comment",
+    "migrate_state", "remove_comments", "section_hints", "show_message", "show_report", "stored_state",
+    "symbol_hints", "ui_enabled", "view_arch",
 ]
 
 LOGGER_NAME = "Protobuf Descriptor Recovery"
@@ -31,6 +33,8 @@ LEGACY_METADATA_KEY = "proto_recover"
 #: Hard cap on the bytes read from a view into the memory image.
 MAX_IMAGE_BYTES = 1 << 31
 MAX_DATA_REFS = 256
+#: Bytes of address space whose symbols one ``get_symbols(start, length)`` call lists.
+SYMBOL_WINDOW = 1 << 24
 MAX_LOGGED_ERRORS = 20
 #: Most [proto-recover] lines one labeling run writes at one address (every descriptor inside one compressed
 #: stream is commented at the stream's address); the rest are counted in one closing line.
@@ -39,7 +43,7 @@ MAX_COMMENT_LINES = 32
 _FLUSH_POLL = 1024
 TABLE_TYPE = "protobuf_DescriptorTable"
 EFACE_TYPE = "go_eface"
-#: The members every protobuf C++ DescriptorTable has had since 3.12 (later members differ by version),
+#: The members every protobuf C++ DescriptorTable has had since 3.15 (later members differ by version),
 #: and the Go interface value goTypes holds.
 TYPE_SOURCE = f"""struct {TABLE_TYPE} {{
     bool is_initialized;
@@ -120,12 +124,25 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
     becomes zeros, capped as the file loader caps them
     (:data:`~.core.binfmt.MAX_FILL` per segment, :data:`~.core.binfmt.MAX_TOTAL_FILL`
     in all), so a tiny file that reserves gigabytes does not make the
-    analysis allocate and search them.
+    analysis allocate and search them.  :func:`image_and_notes_from_view`
+    also returns what was left out.
+    """
+    return image_and_notes_from_view(bv, max_bytes)[0]
+
+
+def image_and_notes_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> Tuple[MemoryImage, List[str]]:
+    """:func:`image_from_view` and the notes on what it left out (segments not read, zero fill not mapped).
+
+    The notes are logged as warnings too; the caller puts them in front of
+    the analysis warnings, as :func:`~.core.recover.analyze_file` does with
+    its loader notes, so the report says what the search could not see.
     """
     ptrsize, big_endian = view_arch(bv)
     regions: List[Region] = []
+    notes: List[str] = []
     total = 0
     fill_left = binfmt.MAX_TOTAL_FILL
+    fill_dropped = 0
     spans = [(s.start, s.end, getattr(s, "data_length", s.end - s.start), bool(getattr(s, "readable", True)),
               bool(getattr(s, "writable", False)), bool(getattr(s, "executable", False)))
              for s in (getattr(bv, "segments", None) or [])]
@@ -138,15 +155,23 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
         backed = max(0, min(length, int(data_length)))
         fill = min(length - backed, binfmt.MAX_FILL, fill_left)
         if total + backed + fill > max_bytes:
-            log("warn", f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched")
+            note = f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched"
+            log("warn", note)
+            notes.append(note)
             continue
         data = bytes(bv.read(start, backed) or b"") if backed else b""
         if len(data) < backed:
             fill = 0  # the view could not read all of the backed bytes: zeros would stand where data is
+        fill_dropped += length - backed - fill
         fill_left -= fill
         total += len(data) + fill
         regions.append(Region(start, data + bytes(fill), "", readable, writable, executable))
-    return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian)
+    if fill_dropped:
+        note = (f"at least {fill_dropped} bytes of zero fill (.bss) not mapped: the fill is capped at "
+                f"{binfmt.MAX_FILL} bytes per segment and {binfmt.MAX_TOTAL_FILL} per view")
+        log("warn", note)
+        notes.append(note)
+    return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian), notes
 
 
 def section_hints(bv) -> List[SectionHint]:
@@ -154,26 +179,72 @@ def section_hints(bv) -> List[SectionHint]:
             for name, section in sorted((getattr(bv, "sections", None) or {}).items())]
 
 
+def _symbol_windows(bv) -> List[Tuple[int, int]]:
+    """``(start, length)`` windows of at most :data:`SYMBOL_WINDOW` bytes over the view's segments, in address order."""
+    windows = []
+    spans = sorted((int(s.start), int(s.end)) for s in (getattr(bv, "segments", None) or []))
+    for start, end in spans:
+        pos = start
+        while pos < end:
+            length = min(SYMBOL_WINDOW, end - pos)
+            windows.append((pos, length))
+            pos += length
+    return windows
+
+
+def _all_symbols(bv, getter, cancelled: Cancelled) -> Iterator[Any]:
+    """Every symbol of the view, listed one segment window at a time with a cancellation poll per window.
+
+    One unranged ``get_symbols()`` builds the list of every symbol of a large
+    program (millions) before the first poll; ranged calls keep each list
+    small.  A symbol listed by two windows is given once.  Without segments,
+    or when the ranged call is not supported (``TypeError``), the unranged
+    list is used.
+    """
+    windows = _symbol_windows(bv)
+    if cancelled is not None and cancelled():
+        raise AnalysisCancelled("cancelled while listing symbols")
+    if windows:
+        seen: Set[Tuple[int, str]] = set()
+        try:
+            for start, length in windows:
+                if cancelled is not None and cancelled():
+                    raise AnalysisCancelled("cancelled while listing symbols")
+                for symbol in getter(start, length) or ():
+                    key = (int(symbol.address), str(getattr(symbol, "raw_name", None) or getattr(symbol, "name", "")))
+                    if key not in seen:
+                        seen.add(key)
+                        yield symbol
+            return
+        except TypeError:
+            if seen:
+                raise  # not an unsupported call: the windows already worked
+    yield from getter() or ()
+
+
 def symbol_hints(bv, cancelled: Cancelled = None) -> List[SymbolHint]:
     """Symbols that name descriptor data (``descriptor_table_protodef_*``, ``*_rawDesc``, ``fileDescriptor_*``).
 
-    ``cancelled`` is asked every 4096 symbols (a large program has millions).
+    Symbols are listed per segment window (:data:`SYMBOL_WINDOW` bytes) and
+    ``cancelled`` is asked before each window and every 4096 symbols (a
+    large program has millions).
     """
     getter = getattr(bv, "get_symbols", None)
     if not callable(getter):
         return []
     hints = []
     try:
-        symbols = getter()
+        for index, symbol in enumerate(_all_symbols(bv, getter, cancelled)):
+            if index % 4096 == 0 and cancelled is not None and cancelled():
+                raise AnalysisCancelled("cancelled while listing symbols")
+            name = str(getattr(symbol, "raw_name", None) or getattr(symbol, "name", ""))
+            if symbol_kind(name) is not None:
+                hints.append(SymbolHint(name, int(symbol.address)))
+    except AnalysisCancelled:
+        raise
     except Exception as exc:  # an API difference must not break the analysis
         log("debug", f"could not list symbols: {exc}")
         return []
-    for index, symbol in enumerate(symbols or ()):
-        if index % 4096 == 0 and cancelled is not None and cancelled():
-            raise AnalysisCancelled("cancelled while listing symbols")
-        name = str(getattr(symbol, "raw_name", None) or getattr(symbol, "name", ""))
-        if symbol_kind(name) is not None:
-            hints.append(SymbolHint(name, int(symbol.address)))
     return hints
 
 
@@ -428,11 +499,14 @@ def _apply_blob(writer: _Writer, item: RecoveredFile) -> None:
 def _apply_tables(writer: _Writer, item: RecoveredFile, ptrsize: int) -> None:
     for table in item.cpp_tables:
         writer.check()
-        if writer.data_var(table.table.address, writer.named_type(TABLE_TYPE), "the descriptor table"):
+        legacy = table.table.layout != LAYOUT_3_15
+        # the struct type describes the current member order: an older table is named and commented, not typed
+        if not legacy and writer.data_var(table.table.address, writer.named_type(TABLE_TYPE), "the descriptor table"):
             writer.summary.tables += 1
         writer.symbol(table.table.address, table.symbol)
         writer.comment(table.table.address, f"{COMMENT_PREFIX} DescriptorTable of {item.name} "
-                                            f"({table.table.num_messages} messages)")
+                                            f"({table.table.num_messages} messages"
+                                            + (f", protobuf {table.table.layout} to 3.14 layout)" if legacy else ")"))
         for count, instance in enumerate(table.instances):
             if count and count % _FLUSH_POLL == 0:  # a table can list millions of instances
                 writer.check()

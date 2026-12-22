@@ -3,11 +3,16 @@
 For every ``.proto`` file the generated ``.pb.cc`` defines
 
 * ``descriptor_table_protodef_<id>``: the serialized descriptor;
-* ``descriptor_table_<id>``: a ``DescriptorTable`` whose layout is the same
-  from protobuf 3.12 to 36 in its first twelve members (``bool
-  is_initialized; bool is_eager; int size; const char* descriptor; const
-  char* filename; once; deps; int num_deps; int num_messages; schemas;
-  default instances; offsets``);
+* ``descriptor_table_<id>``: a ``DescriptorTable``.  From protobuf 3.15 to 36
+  its first twelve members are the same (``bool is_initialized; bool
+  is_eager; int size; const char* descriptor; const char* filename; once;
+  deps; int num_deps; int num_messages; schemas; default instances;
+  offsets``).  Protobuf 3.12 to 3.14 order them ``bool is_initialized; bool
+  is_eager; const char* descriptor; const char* filename; int size; once;
+  init_default_instances; deps; int num_sccs; int num_deps; schemas;
+  default instances; offsets; file_level_metadata; int num_messages``
+  (:data:`LAYOUT_3_12`).  Older releases (``bool* is_initialized`` first)
+  are not recognized;
 * one default instance per message, in the order of the generator's
   flattened message list (nested messages before their parent, map entry
   messages included).  Protobuf 36 calls the array ``file_message_globals``
@@ -30,11 +35,15 @@ from .image import MemoryImage
 from .message import Message
 
 __all__ = [
-    "MAX_INSTANCE_LABELS", "TICK_EVERY", "CodeRanges", "InstanceLabel", "TableMatch", "class_names", "demangle",
+    "LAYOUT_3_12", "LAYOUT_3_15", "MAX_INSTANCE_LABELS", "TICK_EVERY", "CodeRanges", "InstanceLabel", "TableMatch",
+    "class_names", "demangle",
     "filename_identifier", "find_tables", "instance_labels", "itanium_name", "namespace", "protodef_symbol",
     "table_symbol", "typeinfo_name", "vtable_of",
 ]
 
+#: The ``DescriptorTable`` member orders :class:`TableMatch` tells apart (by the first release that has each).
+LAYOUT_3_15 = "3.15"
+LAYOUT_3_12 = "3.12"
 MAX_DEPS = 100_000
 MAX_MESSAGES = 1_000_000
 #: Pointer-aligned copies of a descriptor's address checked as possible DescriptorTable members.
@@ -146,25 +155,36 @@ class TableMatch:
     num_messages: int
     deps: int
     instances: int
+    #: The member order of the table (:data:`LAYOUT_3_15` or :data:`LAYOUT_3_12`).
+    layout: str = LAYOUT_3_15
 
 
 def _layout(image: MemoryImage, ref: int, blob: int, size: int, name: bytes) -> Optional[TableMatch]:
+    """The table whose ``descriptor`` member is at ``ref`` (the member is 8 bytes in, in both layouts)."""
     p = image.ptrsize
     table = ref - 8
-    if image.read_pointer(ref) != blob or image.read_int(table + 4, 4) != size:
+    if image.read_pointer(ref) != blob:
+        return None
+    if image.read_int(table + 4, 4) == size:
+        layout = LAYOUT_3_15
+        deps_at, num_deps_at, num_messages_at, instances_at = 8 + 3 * p, 8 + 4 * p, 12 + 4 * p, 16 + 5 * p
+    elif image.read_int(table + 8 + 2 * p, 4) == size:
+        layout = LAYOUT_3_12
+        deps_at, num_deps_at, num_messages_at, instances_at = 8 + 5 * p, 12 + 6 * p, 16 + 10 * p, 16 + 7 * p
+    else:
         return None
     filename = image.read_pointer(ref + p)
     if filename is None or image.read_cstring(filename, len(name) + 1) != name:
         return None
-    deps = image.read_pointer(table + 8 + 3 * p)
-    num_deps = image.read_int(table + 8 + 4 * p, 4)
-    num_messages = image.read_int(table + 12 + 4 * p, 4)
-    instances = image.read_pointer(table + 16 + 5 * p)
+    deps = image.read_pointer(table + deps_at)
+    num_deps = image.read_int(table + num_deps_at, 4)
+    num_messages = image.read_int(table + num_messages_at, 4)
+    instances = image.read_pointer(table + instances_at)
     if deps is None or num_deps is None or num_messages is None or instances is None:
         return None
     if not 0 <= num_deps <= MAX_DEPS or not 0 <= num_messages <= MAX_MESSAGES:
         return None
-    return TableMatch(table, size, blob, filename, num_deps, num_messages, deps, instances)
+    return TableMatch(table, size, blob, filename, num_deps, num_messages, deps, instances, layout)
 
 
 def find_tables(image: MemoryImage, blob: int, size: int, name: str, refs: Iterable[int] = (), *,

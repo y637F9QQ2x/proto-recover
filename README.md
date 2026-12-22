@@ -57,12 +57,26 @@ logger.
   object's vtable when the binary has RTTI) and their vtables. For Go the
   `goTypes` table is found from the descriptor and typed as `go_eface[]`
   with one comment per entry; Go Metadata Recovery (go-recover) names the Go
-  types those entries point at.
+  types those entries point at. When several tables fit one file's layout
+  (files with a single message often share a shape), the Go type names of
+  their entries (`*<go package>.<Message>`) choose the one that belongs to
+  the file; the report says when a table was chosen that way, and why a Go
+  file got no table (no table fits, or how many fit).
+- **C++ table layouts.** `DescriptorTable` objects are recognized in the
+  member order of protobuf 3.15 and later and in the order of 3.12 to 3.14;
+  the older tables are named and commented but not typed (the
+  `protobuf_DescriptorTable` type describes the newer order). Tables of
+  releases before 3.12 are not recognized.
 - **Nothing to recover is reported, not silent.** When no descriptor is
   found, the report says which protobuf runtime without descriptors the
   binary uses: the C++ lite runtime (`optimize_for = LITE_RUNTIME`), nanopb,
-  protobuf-c, Rust prost, Swift or Objective-C protobuf, or a PyInstaller
-  bundle while the compressed-stream search is off.
+  protobuf-c, Rust prost, Swift or Objective-C protobuf, C# Google.Protobuf
+  (which keeps its descriptors as base64 text), or a PyInstaller bundle while
+  the compressed-stream search is off. Segments of the view that were not
+  read, and zero fill (`.bss`) that was not mapped, are listed in the
+  report's warnings. When two files define many of the same names, the
+  report sums them up in one line per pair of files (the log and the JSON
+  export keep every name).
 - Names and strings from the binary are validated or escaped before they
   reach `.proto` text, file paths, symbols or reports.
 - Crafted input cannot make the analysis crash or run away. Malformed
@@ -180,10 +194,15 @@ for item in export_plan(recovery):
   values per encoded record; a `// [proto-recover]` comment says what was
   left out.
 - The C++ lite runtime, nanopb, protobuf-c, prost and Swift/Objective-C
-  protobuf code embed no descriptors; the report names them instead.
+  protobuf code embed no descriptors, and the base64 descriptors of C#
+  Google.Protobuf code are not decoded; the report names these runtimes
+  instead.
 - Default instances are named only when the table's message count matches
-  the descriptor; Go goTypes tables are labeled only when exactly one table
-  fits (files with a single message often share the same shape).
+  the descriptor. A Go goTypes table is labeled when exactly one table fits,
+  or when the Go type names of the file's own messages and enums single one
+  out among several; that needs `option go_package` in the descriptor and
+  either a table of the binary that fit alone or two such names in the
+  file. Other files' types in a table are not compared by name.
 
 ## Prior art
 
