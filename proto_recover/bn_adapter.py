@@ -35,6 +35,8 @@ MAX_IMAGE_BYTES = 1 << 31
 MAX_DATA_REFS = 256
 #: Bytes of address space whose symbols one ``get_symbols(start, length)`` call lists.
 SYMBOL_WINDOW = 1 << 24
+#: Symbol windows over all segments (64 GiB of address space); past it the unranged list is used.
+MAX_SYMBOL_WINDOWS = 4096
 MAX_LOGGED_ERRORS = 20
 #: Most [proto-recover] lines one labeling run writes at one address (every descriptor inside one compressed
 #: stream is commented at the stream's address); the rest are counted in one closing line.
@@ -179,10 +181,17 @@ def section_hints(bv) -> List[SectionHint]:
             for name, section in sorted((getattr(bv, "sections", None) or {}).items())]
 
 
-def _symbol_windows(bv) -> List[Tuple[int, int]]:
-    """``(start, length)`` windows of at most :data:`SYMBOL_WINDOW` bytes over the view's segments, in address order."""
-    windows = []
+def _symbol_windows(bv) -> Optional[List[Tuple[int, int]]]:
+    """``(start, length)`` windows of at most :data:`SYMBOL_WINDOW` bytes over the view's segments, in address order.
+
+    ``None`` when the segments need more than :data:`MAX_SYMBOL_WINDOWS`
+    windows (a crafted header can declare a segment of 2^56 bytes): the
+    windows are counted before any is built.
+    """
+    windows: List[Tuple[int, int]] = []
     spans = sorted((int(s.start), int(s.end)) for s in (getattr(bv, "segments", None) or []))
+    if sum(-(-(end - start) // SYMBOL_WINDOW) for start, end in spans if end > start) > MAX_SYMBOL_WINDOWS:
+        return None
     for start, end in spans:
         pos = start
         while pos < end:
@@ -199,11 +208,15 @@ def _all_symbols(bv, getter, cancelled: Cancelled) -> Iterator[Any]:
     program (millions) before the first poll; ranged calls keep each list
     small.  A symbol listed by two windows is given once.  Without segments,
     or when the ranged call is not supported (``TypeError``), the unranged
-    list is used.
+    list is used; also when the segments span more than
+    :data:`MAX_SYMBOL_WINDOWS` windows (logged at warn level).
     """
     windows = _symbol_windows(bv)
     if cancelled is not None and cancelled():
         raise AnalysisCancelled("cancelled while listing symbols")
+    if windows is None:
+        log("warn", f"the segments span more than {MAX_SYMBOL_WINDOWS} windows of {SYMBOL_WINDOW} bytes; "
+                    "listing every symbol at once")
     if windows:
         seen: Set[Tuple[int, str]] = set()
         try:

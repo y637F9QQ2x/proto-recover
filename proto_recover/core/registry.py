@@ -108,6 +108,9 @@ class Registry:
         self.conflicts: List[str] = []
         #: ``(text in conflicts, full name, first file, other file)`` of each listed "defined in two files" conflict.
         self.conflict_records: List[Tuple[str, str, str, str]] = []
+        #: A "defined in two files" conflict was not listed (past :data:`MAX_CONFLICTS`): counts of
+        #: ``conflict_records`` are then lower bounds.
+        self.conflicts_capped = False
         self._extensions: Optional[Dict[Tuple[str, int], List[Symbol]]] = None
         self._first_extensions: Optional[Dict[Tuple[str, int], Symbol]] = None
         self._aliases: Dict[str, Optional[str]] = {}
@@ -165,6 +168,8 @@ class Registry:
                 shown = self._conflict(f"{full} is defined in {existing.file} and {file}")
                 if shown is not None:
                     self.conflict_records.append((shown, full, existing.file, file))
+                else:
+                    self.conflicts_capped = True
             return
         self._store(Symbol(full, kind, file, node))
 

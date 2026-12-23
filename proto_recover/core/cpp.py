@@ -160,17 +160,27 @@ class TableMatch:
 
 
 def _layout(image: MemoryImage, ref: int, blob: int, size: int, name: bytes) -> Optional[TableMatch]:
-    """The table whose ``descriptor`` member is at ``ref`` (the member is 8 bytes in, in both layouts)."""
+    """The table whose ``descriptor`` member is at ``ref``.
+
+    The member is 8 bytes in for :data:`LAYOUT_3_15` (after two bools and an
+    ``int``) and one pointer in for :data:`LAYOUT_3_12` (after two bools,
+    padded to pointer alignment): the same offset on 64-bit targets, 4 on
+    32-bit ones.  The 3.12 members then sit at ``filename`` 2p, ``size`` 3p,
+    ``once`` 4p, ``init_default_instances`` 5p, ``deps`` 6p, ``num_sccs`` 7p,
+    ``num_deps`` 7p+4, ``schemas`` 7p+8, default instances 8p+8, ``offsets``
+    9p+8, ``file_level_metadata`` 10p+8 and ``num_messages`` 11p+8.
+    """
     p = image.ptrsize
-    table = ref - 8
     if image.read_pointer(ref) != blob:
         return None
-    if image.read_int(table + 4, 4) == size:
+    if image.read_int(ref - 4, 4) == size:
         layout = LAYOUT_3_15
+        table = ref - 8
         deps_at, num_deps_at, num_messages_at, instances_at = 8 + 3 * p, 8 + 4 * p, 12 + 4 * p, 16 + 5 * p
-    elif image.read_int(table + 8 + 2 * p, 4) == size:
+    elif image.read_int(ref + 2 * p, 4) == size:
         layout = LAYOUT_3_12
-        deps_at, num_deps_at, num_messages_at, instances_at = 8 + 5 * p, 12 + 6 * p, 16 + 10 * p, 16 + 7 * p
+        table = ref - p
+        deps_at, num_deps_at, num_messages_at, instances_at = 6 * p, 7 * p + 4, 11 * p + 8, 8 * p + 8
     else:
         return None
     filename = image.read_pointer(ref + p)

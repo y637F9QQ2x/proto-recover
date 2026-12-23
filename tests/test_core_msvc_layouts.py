@@ -52,13 +52,13 @@ def _table(layout: str, p: int, refs: Dict[str, int]) -> bytes:
         ptr(8 + p, refs["name"])
         struct.pack_into("<ii", out, 8 + 4 * p, 0, len(CLASSES))
         ptr(16 + 5 * p, refs["instances"])
-    else:
-        ptr(8, refs["blob"])
-        ptr(8 + p, refs["name"])
-        struct.pack_into("<i", out, 8 + 2 * p, len(BLOB))
-        struct.pack_into("<ii", out, 8 + 6 * p, 1, 0)  # num_sccs, num_deps
-        ptr(16 + 7 * p, refs["instances"])
-        struct.pack_into("<i", out, 16 + 10 * p, len(CLASSES))
+    else:  # two bools padded to a pointer, then pointers and ints at their natural (ILP32 or LP64) offsets
+        ptr(p, refs["blob"])
+        ptr(2 * p, refs["name"])
+        struct.pack_into("<i", out, 3 * p, len(BLOB))
+        struct.pack_into("<ii", out, 7 * p, 1, 0)  # num_sccs, num_deps
+        ptr(8 * p + 8, refs["instances"])
+        struct.pack_into("<i", out, 11 * p + 8, len(CLASSES))
     return bytes(out)
 
 

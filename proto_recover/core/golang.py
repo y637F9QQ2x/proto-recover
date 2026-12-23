@@ -110,7 +110,7 @@ def go_package_name(file: Message) -> str:
         return ""
     path, _sep, name = value.partition(";")
     if name:
-        return name
+        return go_sanitized(name)
     base = path.rstrip("/").rsplit("/", 1)[-1]
     return go_sanitized(base) if base else ""
 
@@ -559,8 +559,9 @@ def _types_base(image: MemoryImage, state: GoTypesState, tick: Optional[Callable
 
 
 def _choose(image: MemoryImage, search: _Search, names: Sequence[Optional[str]], count: int, state: GoTypesState,
-            tick: Optional[Callable[[], None]], budget: GoTypesBudget) -> Optional[Tuple[int, int]]:
-    """The one tied candidate whose element type names are ``names``, or ``None``.
+            tick: Optional[Callable[[], None]], budget: GoTypesBudget) -> Tuple[Optional[Tuple[int, int]], bool]:
+    """The one tied candidate whose element type names are ``names`` (or ``None``), and whether the goTypes
+    element budget stopped the name checks before they could settle the tie.
 
     Every element with a name must match; exactly one candidate may.  A
     candidate whose array has several headers cannot be chosen (the
@@ -568,33 +569,35 @@ def _choose(image: MemoryImage, search: _Search, names: Sequence[Optional[str]],
     """
     wanted = _expected(names)
     if not wanted or search.overflow or len(search.verified) < 2:
-        return None
+        return None, False
     candidates = [(header, array, _rtypes(image, array, count)) for header, array in search.verified]
     base = _types_base(image, state, tick, budget)
     chosen: List[Tuple[int, int]] = []
     if base is not None:
         for header, array, rtypes in candidates:
             if not _charge(budget, len(wanted)):
-                return None
+                return None, True
             if _all_match(image, base, rtypes, wanted):
                 chosen.append((header, array))
+    elif budget.capped:  # the base was not found because the budget ran out
+        return None, True
     elif len(wanted) >= 2:  # each candidate offers its own base; with two names a wrong one fails
         records = _records(image, wanted[0][1], state, tick)
         if records is None:
-            return None
+            return None, False
         found_bases: Set[int] = set()
         for header, array, rtypes in candidates:
             bases = _bases(image, rtypes, wanted, records, budget)
             if budget.capped:
-                return None
+                return None, True
             if bases:
                 chosen.append((header, array))
                 found_bases |= bases
         if len(chosen) == 1:
             state.types_base = _one_base(found_bases)
     if len(chosen) != 1 or search.headers[chosen[0][1]] != 1:
-        return None
-    return chosen[0]
+        return None, False
+    return chosen[0], False
 
 
 def match_go_types(image: MemoryImage, layout: Sequence[GoTypeEntry],
@@ -634,7 +637,8 @@ def match_go_types_explained(image: MemoryImage, layout: Sequence[GoTypeEntry],
 
     The reason is ``"no table fits"``, ``"ambiguous: N tables fit"`` (``at
     least N`` when the search stopped at :data:`MAX_TIED`), or that the
-    element budget was spent.
+    element budget was spent (before the search, or before the Go type names
+    could settle a tie).
     """
     if not layout or not any(e.kind != MAP_ENTRY for e in layout):
         return None, ""
@@ -653,10 +657,12 @@ def match_go_types_explained(image: MemoryImage, layout: Sequence[GoTypeEntry],
     winner = cache[shape]
     chosen = False
     if winner is None and search is not None and names is not None:
-        picked = _choose(image, search, names, len(shape), state, tick, budget)
+        picked, spent = _choose(image, search, names, len(shape), state, tick, budget)
         if picked is not None:
             winner = (picked[0], picked[1], True)
             chosen = True
+        elif spent:
+            return None, "not settled: the goTypes element budget was spent"
     if winner is None:
         return None, _miss(search)
     header, array, kinds = winner

@@ -557,6 +557,34 @@ def test_symbols_are_listed_per_segment_window(monkeypatch):
     assert 0 < len(calls) < windows  # stopped between two windows, long before the last
 
 
+def test_a_huge_segment_lists_symbols_at_once_instead_of_window_by_window():
+    calls = []
+
+    class Huge:
+        segments = [bn.Segment(0x1000, 1 << 40)]  # 65536 windows of 16 MiB
+
+        def get_symbols(self, start=None, length=None):
+            calls.append(start)
+            return [bn.CoreSymbol(bn.SymbolType.DataSymbol, 0x1000, "x.file_a_proto_rawDesc")]
+
+    assert [s.name for s in adapter.symbol_hints(Huge())] == ["x.file_a_proto_rawDesc"]
+    assert calls == [None]  # one unranged call, no window loop
+    assert any(level == "warn" and "listing every symbol at once" in text for level, text, _g in bn.LOG)
+
+
+def test_symbol_windows_are_counted_before_they_are_built():
+    class Crafted:
+        segments = [bn.Segment(0, 1 << 56)]  # 2^32 windows: never built
+
+    assert adapter._symbol_windows(Crafted()) is None
+    within = adapter.MAX_SYMBOL_WINDOWS * adapter.SYMBOL_WINDOW
+
+    class Edge:
+        segments = [bn.Segment(0, within)]
+
+    assert len(adapter._symbol_windows(Edge())) == adapter.MAX_SYMBOL_WINDOWS
+
+
 def test_symbols_seen_by_two_windows_are_given_once_and_old_apis_fall_back():
     class Overlapping:
         segments = [bn.Segment(0x1000, 0x100), bn.Segment(0x1080, 0x100)]

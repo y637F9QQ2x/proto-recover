@@ -153,8 +153,10 @@ def _warning_lines(recovery: Recovery) -> List[str]:
     A pair with at most :data:`MAX_CONFLICT_LINES` conflicts keeps one line
     per name; a pair with more gets one line (where its first conflict was)
     with the count and the first names.  The JSON export and the log keep
-    every line.
+    every line.  When conflicts past the registry's listing cap were dropped,
+    the count is printed as "at least N".
     """
+    capped = bool(getattr(recovery.registry, "conflicts_capped", False))
     groups: Dict[Tuple[str, str], List[str]] = {}
     text_of: Dict[str, Tuple[str, str]] = {}
     for text, full, first, other in getattr(recovery.registry, "conflict_records", ()):
@@ -172,7 +174,7 @@ def _warning_lines(recovery: Recovery) -> List[str]:
         done.add(pair)
         names = groups[pair]
         shown = ", ".join(_cut(n) for n in names[:CONFLICT_EXAMPLES])
-        lines.append(f"{len(names)} names are defined in {_cut(pair[0])} and {_cut(pair[1])}, such as {shown}"
+        lines.append(("at least " if capped else "") + f"{len(names)} names are defined in {_cut(pair[0])} and {_cut(pair[1])}, such as {shown}"
                      + (" and more" if len(names) > CONFLICT_EXAMPLES else "") + _expected_copy(recovery, *pair))
     return lines
 

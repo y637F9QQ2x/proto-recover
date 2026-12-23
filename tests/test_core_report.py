@@ -239,6 +239,17 @@ def test_many_conflicts_of_one_file_pair_are_summed_up_in_reports():
     assert sum(" is defined in " in line for line in markdown_report(few, "t", "app").split("\n")) == 5
 
 
+def test_a_conflict_group_past_the_listing_cap_is_counted_as_a_lower_bound():
+    from proto_recover.core.registry import MAX_CONFLICTS
+
+    recovery = analyze_image(MemoryImage([Region(0, conflicting("a/x.proto", "b/x.proto", MAX_CONFLICTS + 5))]))
+    assert recovery.registry.conflicts_capped
+    for text in (markdown_report(recovery, "t", "app"), plaintext_report(recovery, "t", "app")):
+        assert f"at least {MAX_CONFLICTS} names are defined in a/x.proto and b/x.proto" in text
+    exact = analyze_image(MemoryImage([Region(0, conflicting("a/x.proto", "b/x.proto", 7))]))
+    assert not exact.registry.conflicts_capped and "at least" not in markdown_report(exact, "t", "app")
+
+
 def test_a_short_name_copy_of_a_protoc_file_is_marked_expected():
     recovery = analyze_image(MemoryImage([Region(0, conflicting("x.proto", "google/protobuf/x.proto", 6))]))
     text = plaintext_report(recovery, "t", "app")

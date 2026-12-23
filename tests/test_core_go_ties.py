@@ -254,6 +254,43 @@ def test_name_checks_charge_the_budget_and_base_searches_are_capped(monkeypatch)
     assert tight.capped and tight.left == 0
 
 
+def test_a_tie_the_budget_stopped_says_so_not_ambiguous():
+    image, _headers = go_image([ANCHOR, ANY, DURATION], [
+        [("P", "pa.First"), ("P", "pa.SecondMsg")], [("P", "t2.Duration")], [("P", "t1.Any")]])
+    decoded = {item.name: item.file for item in analyze_image(image).files}
+    budget = golang.GoTypesBudget()
+    state = golang.GoTypesState()
+    for name in ("a.proto", "t1.proto"):
+        layout = golang.go_types_layout(decoded[name])
+        golang.match_go_types(image, layout, {}, budget=budget, names=golang.go_type_names(decoded[name], layout),
+                              state=state)
+    tight = golang.GoTypesBudget(budget.used - 1)  # the search fits, the name checks of the tie do not
+    state = golang.GoTypesState()
+    misses = []
+    for name in ("a.proto", "t1.proto"):
+        layout = golang.go_types_layout(decoded[name])
+        misses.append(golang.match_go_types_explained(image, layout, {}, budget=tight, state=state,
+                                                      names=golang.go_type_names(decoded[name], layout))[1])
+    assert tight.capped and misses == ["", "not settled: the goTypes element budget was spent"]
+    # a budget spent before the types base was found stops the name checks too
+    layout = golang.go_types_layout(decoded["t1.proto"])
+    search = golang._search(image, golang._shape(layout))
+    spent = golang.GoTypesBudget()
+    spent.capped = True
+    assert golang._choose(image, search, golang.go_type_names(decoded["t1.proto"], layout), len(layout),
+                          golang.GoTypesState(), None, spent) == (None, True)
+
+
+def test_a_go_package_name_after_the_semicolon_is_sanitized():
+    dashed = go_file("d.proto", "d", "example.com/x;foo-bar", ["Msg"])
+    assert golang.go_package_name(decode_message(dashed, "FileDescriptorProto")) == "foo_bar"
+    image, headers = go_image([ANCHOR, ANY, dashed], [
+        [("P", "pa.First"), ("P", "pa.SecondMsg")], [("P", "foo_bar.Msg")], [("P", "t1.Any")]])
+    items = by_name(analyze_image(image))
+    assert items["d.proto"].go_types is not None and items["d.proto"].go_types.header == headers[1]
+    assert items["d.proto"].go_types.chosen_by_names
+
+
 def test_mutated_go_type_names_and_tables_never_raise():
     """Names and tables come from the binary: 2000 mutated images give bounded answers and keep the budget sane."""
     rng = random.Random(1717)
