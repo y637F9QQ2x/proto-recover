@@ -12,85 +12,113 @@ logger.
 
 ## Features
 
-- **Finding descriptors.** Current protobuf C++ code puts every
-  `descriptor_table_protodef_*` array into a dedicated `protodesc_cold`
-  section in GCC/Clang ELF builds that are not for Apple platforms (protobuf
-  3.x through 36); that section is read first. Symbols named
-  `descriptor_table_protodef_*`, `*file_*_rawDesc` (Go, the bytes or a slice
-  header pointing at them) and `*fileDescriptor_*` (golang/protobuf v1) are
-  followed. Everything else is found from the file name: a descriptor starts
-  with its `.proto` file name, so the search backs up from every `.proto`
-  string to the `0x0A` tag in front of the name's length (a 10-byte name,
-  whose length byte is `0x0A` as well, and two-byte lengths included) and
-  checks forward with the decoder. This covers Mach-O and Windows (MSVC,
-  MinGW) builds, older C++ builds, Go `rawDesc` bytes and string constants,
-  and the `AddSerializedFile` arguments of Python `*_pb2` modules (a marshal
-  length prefix in front of the bytes makes their size exact). gzip streams
-  that hold one descriptor (golang/protobuf v1) and zlib streams whose
-  contents name `.proto` files (PyInstaller archives) are searched too.
-- **Where a descriptor ends.** A blob has no length of its own, so the
-  decoder reads fields until the first one that is out of field-number order,
-  repeated although singular, unknown, of the wrong wire type, malformed or
-  implausible (a second file name means the next descriptor starts).
-  Descriptors laid out back to back are split exactly; a candidate that is
-  only a name is rejected.
-- **Compilable `.proto` files.** proto2, proto3 and editions (2023, 2024 and
-  2026 labels): messages, every field label, type and option, defaults,
-  `json_name` where it differs from the default, oneofs (proto3 `optional`
-  as such), maps, groups, extension ranges, extensions, reserved ranges and
-  names, enums (aliases, reserved ranges), services and RPC methods
-  (streaming, options), `import public`/`weak`/`option` and `export`/`local`
-  visibility. Options are printed by name (`features.*` included);
-  custom options are resolved through the extensions of the recovered files,
-  including message values in text format and language features such as
-  `features.(pb.cpp).string_type`. Type names are written as short as
-  protoc's scoping rules allow without changing what they resolve to (or
-  always fully qualified). Nested messages and fields keep the order protoc
-  recorded. Everything that cannot be expressed is said in a
-  `// [proto-recover]` comment.
-- **Labels in the view.** Each descriptor becomes a `char[]` data variable
-  with the name generated code gives it (`descriptor_table_protodef_<file>`,
-  `<go package>.file_<path>_rawDesc`, `fileDescriptor_<hash>`) and a comment
-  that sums it up. For C++ the `DescriptorTable` that points at it is typed
-  (`protobuf_DescriptorTable`) and named, and so are the default instances it
-  lists (`ns::_Msg_default_instance_`, checked against the RTTI name of each
-  object's vtable when the binary has RTTI) and their vtables. For Go the
-  `goTypes` table is found from the descriptor and typed as `go_eface[]`
-  with one comment per entry; Go Metadata Recovery (go-recover) names the Go
-  types those entries point at. When several tables fit one file's layout
-  (files with a single message often share a shape), the Go type names of
-  their entries (`*<go package>.<Message>`) choose the one that belongs to
-  the file; the report says when a table was chosen that way, and why a Go
-  file got no table (no table fits, or how many fit).
-- **C++ table layouts.** `DescriptorTable` objects are recognized in the
-  member order of protobuf 3.15 and later and in the order of 3.12 to 3.14;
-  the older tables are named and commented but not typed (the
-  `protobuf_DescriptorTable` type describes the newer order). Tables of
-  releases before 3.12 are not recognized.
-- **Nothing to recover is reported, not silent.** When no descriptor is
-  found, the report says which protobuf runtime without descriptors the
-  binary uses: the C++ lite runtime (`optimize_for = LITE_RUNTIME`), nanopb,
-  protobuf-c, Rust prost, Swift or Objective-C protobuf, C# Google.Protobuf
-  (which keeps its descriptors as base64 text), or a PyInstaller bundle while
-  the compressed-stream search is off. Segments of the view that were not
-  read, and zero fill (`.bss`) that was not mapped, are listed in the
-  report's warnings. When two files define many of the same names, the
-  report sums them up in one line per pair of files (the log and the JSON
-  export keep every name).
-- Names and strings from the binary are validated or escaped before they
-  reach `.proto` text, file paths, symbols or reports.
-- Crafted input cannot make the analysis crash or run away. Malformed
-  headers and descriptors are skipped with an error, and memory and work
-  stay proportional to the input: file headers cannot map a file's data
-  many times over, a blob whose names would cost far more than its own size
-  is rejected, a name lookup costs the length of the names, not that
-  times the nesting depth, and the `.proto` text of one descriptor is capped
-  in proportion to its size (a crafted descriptor that refers to one long
-  name thousands of times ends with a `// [proto-recover] output truncated`
-  comment). A search whose rejected candidates use up a
-  decoding budget stops and says so in the report's warnings, and so do the
-  run-wide caps on decompressed output, decoded descriptors and named
-  default instances; ordinary binaries stay far below them.
+### Finding descriptors
+
+Current protobuf C++ code puts every `descriptor_table_protodef_*` array
+into a dedicated `protodesc_cold` section in GCC/Clang ELF builds that are
+not for Apple platforms (protobuf 3.x through 36), and the plugin reads that
+section first. It then follows symbols named `descriptor_table_protodef_*`,
+`*file_*_rawDesc` (Go, the bytes or a slice header pointing at them) and
+`*fileDescriptor_*` (golang/protobuf v1).
+
+Everything else is found from the file name. A descriptor starts with its
+`.proto` file name, so the search backs up from every `.proto` string to the
+`0x0A` tag in front of the name's length and checks forward with the
+decoder. It also handles a 10-byte name, whose length byte is `0x0A` as
+well, and two-byte lengths. The name search covers Mach-O and Windows (MSVC,
+MinGW) builds, older C++ builds, Go `rawDesc` bytes and string constants,
+and the `AddSerializedFile` arguments of Python `*_pb2` modules, where a
+marshal length prefix in front of the bytes makes their size exact. gzip
+streams that hold one descriptor (golang/protobuf v1) and zlib streams whose
+contents name `.proto` files (PyInstaller archives) are searched too.
+
+### Where a descriptor ends
+
+A blob has no length of its own. The decoder reads fields until the first
+one that is out of field-number order, repeated although singular, unknown,
+of the wrong wire type, malformed or implausible (a second file name means
+the next descriptor starts). Descriptors laid out back to back are split
+exactly, and a candidate that is only a name is rejected.
+
+### Compilable `.proto` files
+
+The output covers proto2, proto3 and editions (2023, 2024 and 2026 labels):
+messages, every field label, type and option, defaults, `json_name` where it
+differs from the default, oneofs (proto3 `optional` as such), maps, groups,
+extension ranges, extensions, reserved ranges and names, enums (aliases,
+reserved ranges), services and RPC methods (streaming, options),
+`import public`/`weak`/`option` and `export`/`local` visibility.
+
+Options are printed by name (`features.*` included). Custom options are
+resolved through the extensions of the recovered files, including message
+values in text format and language features such as
+`features.(pb.cpp).string_type`. Type names are written as short as protoc's
+scoping rules allow without changing what they resolve to (or always fully
+qualified). Nested messages and fields keep the order protoc recorded.
+Anything that cannot be expressed is noted in a `// [proto-recover]`
+comment.
+
+### Labels in the view
+
+Each descriptor becomes a `char[]` data variable with the name generated
+code gives it (`descriptor_table_protodef_<file>`,
+`<go package>.file_<path>_rawDesc`, `fileDescriptor_<hash>`) and a comment
+that sums it up.
+
+For C++ the `DescriptorTable` that points at it is typed
+(`protobuf_DescriptorTable`) and named, and so are the default instances it
+lists (`ns::_Msg_default_instance_`, checked against the RTTI name of each
+object's vtable when the binary has RTTI) and their vtables.
+
+For Go the `goTypes` table is found from the descriptor and typed as
+`go_eface[]` with one comment per entry; Go Metadata Recovery (go-recover)
+names the Go types those entries point at. Files with a single message often
+share a table shape, so several tables can fit one file's layout. In that
+case the Go type names of their entries (`*<go package>.<Message>`) pick the
+table that belongs to the file. The report says when a table was chosen that
+way, and why a Go file got no table (no table fits, or how many fit).
+
+### C++ table layouts
+
+`DescriptorTable` objects are recognized in the member order of protobuf
+3.15 and later and in the order of 3.12 to 3.14. The older tables are named
+and commented but not typed, because the `protobuf_DescriptorTable` type
+describes the newer order. Tables of releases before 3.12 are not
+recognized.
+
+### The report
+
+When no descriptor is found, the report says which protobuf runtime without
+descriptors the binary uses: the C++ lite runtime
+(`optimize_for = LITE_RUNTIME`), nanopb, protobuf-c, Rust prost, Swift or
+Objective-C protobuf, C# Google.Protobuf (which keeps its descriptors as
+base64 text), or a PyInstaller bundle while the compressed-stream search is
+off. Segments of the view that were not read, and zero fill (`.bss`) that
+was not mapped, are listed in the report's warnings. When two files define
+many of the same names, the report sums them up in one line per pair of
+files (the log and the JSON export keep every name).
+
+### Malformed and crafted input
+
+Names and strings from the binary are validated or escaped before they
+reach `.proto` text, file paths, symbols or reports. Malformed headers and
+descriptors are skipped with an error, and memory and work stay
+proportional to the input; `tests/test_core_hostile.py` and
+`tests/test_core_fuzz.py` feed such input to the core. These limits bound
+the work:
+
+- File headers cannot map a file's data many times over.
+- A blob whose names would cost far more than its own size is rejected.
+- A name lookup costs the length of the names and does not grow with the
+  nesting depth.
+- The `.proto` text of one descriptor is capped in proportion to its size.
+  A crafted descriptor that refers to one long name thousands of times ends
+  with a `// [proto-recover] output truncated` comment.
+- A search whose rejected candidates use up a decoding budget stops and says
+  so in the report's warnings. The rejected candidates of a real binary add
+  up to a few dozen bytes.
+- The run-wide caps on decompressed output, decoded descriptors and named
+  default instances are reported the same way when they are reached.
 
 ## Installation
 
@@ -108,10 +136,8 @@ packages.
 | Plugins > Protobuf Descriptor Recovery > Label Descriptors | Types, names and comments the descriptors and their C++/Go tables. |
 | Plugins > Protobuf Descriptor Recovery > Show Report (No Changes) | Lists the descriptors and what was found next to them without changing the view. |
 | Plugins > Protobuf Descriptor Recovery > Export Descriptor Set... | Saves every descriptor as one `FileDescriptorSet` (`.binpb`, `.pb`, `.protoset`), or the JSON export for a `.json` name. |
-| Plugins > Protobuf Descriptor Recovery > Decode Descriptor Here | (also in the address context menu) Decodes the descriptor that starts at the address, labels it and shows its `.proto` source. For unusual builds the automatic search misses. |
+| Plugins > Protobuf Descriptor Recovery > Decode Descriptor Here | (also in the address context menu) Decodes the descriptor that starts at the address, labels it and shows its `.proto` source. Use it for builds the automatic search misses. |
 | Plugins > Protobuf Descriptor Recovery > Remove [proto-recover] Comments | Removes every `[proto-recover]` comment line (asks first; other comment text stays). |
-
-Notes:
 
 - Commands that search the view run as a background task with Cancel; the
   changes of one command are a single undo step, and cancelling while labels
@@ -144,24 +170,12 @@ Notes:
 - The descriptor set works directly with protoc, for example
   `protoc --decode=pkg.Message --descriptor_set_in=descriptor_set.binpb < message.bin`.
 
-Settings:
-
-| Setting | Title | Default | Meaning |
-|---|---|---|---|
-| `proto_recover.scanCompressed` | Search compressed streams | true | Also search gzip and zlib streams (golang/protobuf v1, PyInstaller). |
-| `proto_recover.scanNames` | Search .proto file names | true | Find descriptors outside a `protodesc_cold` section from their `.proto` file names. |
-| `proto_recover.labelTables` | Label generated tables | true | Find and label the C++ descriptor tables, default instances and vtables, and the Go goTypes tables. |
-| `proto_recover.shortTypeNames` | Short type names | true | Write type names as short as scoping allows; off writes every type as `.package.Type`. |
-| `proto_recover.exportWellKnown` | Write google/protobuf files | false | Also write protoc's own `google/protobuf/*.proto` files when they were recovered. |
-| `proto_recover.writeExtras` | Write descriptor set and JSON | true | Write `descriptor_set.binpb` and `proto-recover.json` next to the `.proto` files. |
-| `proto_recover.showReport` | Show report | true | Show a Markdown report after a command. |
-
 ### Scripting
 
 Labeling stores a summary in the view metadata under `proto_recover.state` (`format` is
 `proto-recover-state` and `version` is `1`; treat anything else as absent). A summary that
 an earlier build stored under `proto_recover`, without `format` and `version`, is moved to
-`proto_recover.state` the next time the view is labeled, so nothing stored is lost:
+`proto_recover.state` the next time the view is labeled. To read it:
 
 ```python
 info = bv.query_metadata("proto_recover.state")
@@ -181,6 +195,18 @@ for item in export_plan(recovery):
     print(item.text)
 ```
 
+## Settings
+
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `proto_recover.scanCompressed` | Search compressed streams | true | Also search gzip and zlib streams (golang/protobuf v1, PyInstaller). |
+| `proto_recover.scanNames` | Search .proto file names | true | Find descriptors outside a `protodesc_cold` section from their `.proto` file names. |
+| `proto_recover.labelTables` | Label generated tables | true | Find and label the C++ descriptor tables, default instances and vtables, and the Go goTypes tables. |
+| `proto_recover.shortTypeNames` | Short type names | true | Write type names as short as scoping allows; off writes every type as `.package.Type`. |
+| `proto_recover.exportWellKnown` | Write google/protobuf files | false | Also write protoc's own `google/protobuf/*.proto` files when they were recovered. |
+| `proto_recover.writeExtras` | Write descriptor set and JSON | true | Write `descriptor_set.binpb` and `proto-recover.json` next to the `.proto` files. |
+| `proto_recover.showReport` | Show report | true | Show a Markdown report after a command. |
+
 ## Limitations
 
 - Only what a descriptor records can be recovered: comments, formatting,
@@ -193,10 +219,9 @@ for item in export_plan(recovery):
   repeated field inside an option's message value with at most 10,000
   values per encoded record; a `// [proto-recover]` comment says what was
   left out.
-- The C++ lite runtime, nanopb, protobuf-c, prost and Swift/Objective-C
-  protobuf code embed no descriptors, and the base64 descriptors of C#
-  Google.Protobuf code are not decoded; the report names these runtimes
-  instead.
+- Runtimes that embed no descriptors (listed under "The report" above) give
+  nothing to recover, and the base64 descriptors of C# Google.Protobuf code
+  are not decoded.
 - Default instances are named only when the table's message count matches
   the descriptor. A Go goTypes table is labeled when exactly one table fits,
   or when the Go type names of the file's own messages and enums single one
