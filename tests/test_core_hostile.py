@@ -545,7 +545,7 @@ def test_the_symbol_path_has_the_stream_input_budget():
     assert locate(img, symbols=symbol, options=LocateOptions(filenames=False, compressed=False)).found
 
 
-def test_the_total_output_cap_follows_the_suite_limit():
+def test_the_total_output_cap_is_at_most_256_mib():
     assert LocateOptions().max_total_output <= 256 << 20
 
 

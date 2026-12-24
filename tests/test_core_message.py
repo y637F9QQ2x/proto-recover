@@ -112,7 +112,7 @@ def test_store_replaces_a_scalar_and_appends_repeated():
 
 
 def test_depth_and_field_limits():
-    assert MAX_DEPTH <= 64  # the suite's recursion cap
+    assert MAX_DEPTH <= 64  # the parser recursion cap
     nested = len_field(1, "x")
     for _ in range(105):
         nested = len_field(3, len_field(1, "n") + nested)
