@@ -219,9 +219,9 @@ for item in export_plan(recovery):
   repeated field inside an option's message value with at most 10,000
   values per encoded record; a `// [proto-recover]` comment says what was
   left out.
-- Runtimes that embed no descriptors (listed under "The report" above) give
-  nothing to recover, and the base64 descriptors of C# Google.Protobuf code
-  are not decoded.
+- Code built for a protobuf runtime without descriptors gives nothing to
+  recover (the report names the runtime), and the base64 descriptors of C#
+  Google.Protobuf code are not decoded.
 - Default instances are named only when the table's message count matches
   the descriptor. A Go goTypes table is labeled when exactly one table fits,
   or when the Go type names of the file's own messages and enums single one
